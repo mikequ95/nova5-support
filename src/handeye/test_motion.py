@@ -46,20 +46,18 @@ def require_test_motion(config, current_flange, plan, anchor_flange, plane, *, e
     high = config["motion"].get("workspace_max_mm")
     if (low is None) != (high is None):
         raise ValueError("Workspace bounds must be both specified or both absent")
-    if low is not None:
-        low, high = workspace_bounds(config, error_message="Invalid workspace bounds")
-    for label, f in (("current", current), ("target", target)):
-        t = f @ tcp
-        if low is not None:
-            for endpoint in (f[:3, 3], t[:3, 3]):
-                if np.any(endpoint < low) or np.any(endpoint > high):
+    if low is not None or any(k in config["motion"] for k in ("tcp_workspace_min_mm", "tcp_workspace_max_mm")):
+        for tool in (False, True):
+            lo, hi = workspace_bounds(config, tcp=tool, error_message="Invalid workspace bounds")
+            for label, f in (("current", current), ("target", target)):
+                point = (f @ tcp if tool else f)[:3, 3]
+                if np.any(point < lo) or np.any(point > hi):
                     raise ValueError(f"{label} flange/TCP exceeds configured workspace")
 
 
 def main(argv=None):
     import argparse
     from .cli import click
-    from .workflow import load_config
 
     parser = argparse.ArgumentParser(description="Click the table to target the gripper TCP 150 mm above it; click to preview and M to confirm motion")
     parser.add_argument("--config", default="config.json")
@@ -69,13 +67,12 @@ def main(argv=None):
     args.height_mm = HEIGHT_MM
     args.test_motion = True
     try:
-        config = load_config(args.config)
         print("Target: 150 mm above the clicked surface along base Z, keeping the current orientation.")
         print("Click to preview; M confirms motion (requires --execute); R refreshes; Q/ESC exits or requests stop.")
         print("Test speed is 50 mm/s; move linearly from the current pose to the target without pre-positioning.")
         print("Ensure the entire straight path is clear; this program does not plan around obstacles.")
         print("Execution requires TCP/IP control mode, an enabled arm and User0/Tool0; this script does not switch modes, enable the arm or clear alarms.")
-        click(args, config)
+        click(args)
     except (ValueError, RuntimeError, OSError) as exc:
         parser.exit(2, f"Error: {exc}\n")
     except KeyboardInterrupt:

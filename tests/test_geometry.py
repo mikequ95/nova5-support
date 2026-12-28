@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: MulanPSL-2.0
+import subprocess
+import sys
+
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
@@ -81,3 +84,15 @@ def test_pivot_recovers_tool_translation_and_rejects_no_rotation():
     assert result["rms_mm"] < 1e-9
     with pytest.raises(ValueError, match="rotation"):
         fit_tcp_pivot([np.eye(4)] * 6)
+
+
+def test_arm_transforms_without_opencv():
+    subprocess.run(
+        [sys.executable, "-c", (
+            "import sys\n"
+            "sys.modules['cv2'] = None\n"
+            "from handeye.geometry import pose_to_transform, transform_to_pose\n"
+            "assert transform_to_pose(pose_to_transform([0] * 6)) == [0] * 6\n"
+        )],
+        check=True,
+    )

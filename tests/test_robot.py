@@ -32,6 +32,7 @@ class FakeSdkRobot:
         self.feedback = SimpleNamespace(
             timestamp=1000,
             robot_mode=5, enable_status=True, error_status=False, collision_state=0,
+            program_state=0., current_command_id=self.command_id,
             running_status=0, run_queued_cmd=0, pause_cmd_flag=0, drag_status=0, jog_status=0,
             user_coordinate=0, tool_coordinate=0, user_value=[0] * 6, tool_value=[0] * 6,
             joint_state=SimpleNamespace(qd_actual=[0] * 6, q_actual=[1, 2, 3, 4, 5, 6]),
@@ -93,6 +94,7 @@ class FakeSdkRobot:
         self.calls.append(("MovL", list(pose), coord_type, kwargs))
         self.target = pose
         self.command_id += 1
+        self.feedback.current_command_id = self.command_id
         self.mode = 7
         self.on_move()
         return self.motion_reply or f"0,{{{self.command_id}}},MovL(pose={{1,2,3,4,5,6}},user=0,tool=0);"
@@ -176,11 +178,23 @@ class RobotTests(unittest.TestCase):
         self.assertFalse(any(isinstance(c, tuple) and c[0] == "MovL" for c in self.fake.calls))
         self.assertNotIn("Stop", self.fake.calls)
 
+    def test_rejected_final_check_never_moves_or_stops(self):
+        def reject():
+            raise ValueError("Session changed")
+
+        with self.assertRaisesRegex(ValueError, "Session changed"):
+            self.robot().move_flange([105, 200, 300, 180, 0, 0], 10, before_submit=reject,
+                                     on_dispatch=lambda: self.fail("Rejected before dispatch"))
+        self.assertFalse(any(isinstance(c, tuple) and c[0] == "MovL" for c in self.fake.calls))
+        self.assertNotIn("Stop", self.fake.calls)
+
     def test_success_waits_and_uses_mm_speed_and_zero_frames(self):
         robot = self.robot()
         target = [105, 200, 300, 180, 0, 0]
-        robot.move_flange(target, 10, timeout_s=1)
+        robot.move_flange(target, 10, timeout_s=1, on_dispatch=lambda: self.fake.calls.append("dispatch"))
         moves = [c for c in self.fake.calls if isinstance(c, tuple) and c[0] == "MovL"]
+        self.assertEqual(self.fake.calls.count("dispatch"), 1)
+        self.assertLess(self.fake.calls.index("dispatch"), self.fake.calls.index(moves[0]))
         self.assertEqual(moves, [("MovL", target, 1, {"user": 0, "tool": 0, "speed": 10, "cp": 0})])
         self.assertEqual(robot.read_flange_pose(), target)
         self.assertNotIn("Stop", self.fake.calls)
@@ -197,7 +211,103 @@ class RobotTests(unittest.TestCase):
             mock.start()
             self.addCleanup(mock.stop)
 
-    def test_test_motion_uses_actual_pose_stability_despite_velocity_noise(self):
+    def motion_sample(self, i, speed=.01, offset=0, *, stamp=None):
+        packet = self.fake.feedback
+        packet.tcp_speed_actual.values[2] = speed
+        received = i / 125 if stamp is None else stamp
+        state = DobotRobot._feedback_state(packet, received, pose_stability=True)
+        return dict(sequence=i, received_at=received, controller_timestamp=i * 8,
+                    flange_pose_mm_deg=[100, 200, 300 + offset, 180, 0, 0], state=state)
+
+    def motion_window(self, rows, length=174):
+        from handeye.capture import CaptureStability
+        from handeye.geometry import pose_to_transform
+
+        tcp = pose_to_transform([0, 0, length, 0, 0, 0])
+        window = CaptureStability.for_stop(rows[0], tcp_offset=tcp)
+        window.add(rows[1:])
+        return window
+
+    def test_windowed_motion_checks_every_sample(self):
+        packet = self.fake.feedback
+        packet.joint_state.qd_target = [0.] * 6
+        packet.joint_state.qd_actual[2] = .02
+        packet.tcp_speed_target = FakePose([0.] * 6)
+        sample = self.motion_sample
+        check = self.motion_window
+        rows = [sample(i, -.49 if i % 4 else .02) for i in range(129)]
+        window = check(rows)
+        self.assertTrue(window.covers(rows[-1]["received_at"]))
+        with self.assertRaisesRegex(ValueError, "stale"):
+            window.check_fresh(1.15)
+        self.assertFalse(rows[1]["state"]["stationary"])
+        for sign in (lambda i: 1, lambda i: (-1) ** i):
+            noisy = check([sample(i, .15 * sign(i)) for i in range(126)])
+            self.assertTrue(noisy.covers(1))
+        for displacement in (lambda i: .08 * i / 125, lambda i: .04 * min(i, 125-i) / 125):
+            with self.assertRaisesRegex(ValueError, "TCP moved"):
+                check([sample(i, offset=displacement(i)) for i in range(126)])
+        rows = rows[:126]
+        for field in (packet.joint_state.qd_target, packet.tcp_speed_target.values):
+            field[-1] = .11
+            with self.assertRaises(ValueError):
+                check(rows + [sample(126, .01)])
+            field[-1] = 0.
+
+        packet.tcp_speed_actual.values[-1] = .11
+        angular = sample(126)
+        self.assertFalse(angular["state"]["stationary"])
+        self.assertFalse(angular["state"]["tcp_linear_mm_s"])
+        self.assertTrue(check(rows + [angular]).covers(1))
+        packet.tcp_speed_actual.values[-1] = 0.
+        missing = sample(126)
+        missing["state"]["joint_position_deg"] = []
+        with self.assertRaisesRegex(ValueError, "joint positions"):
+            check(rows + [missing])
+        rotated = sample(126, .01)
+        rotated["flange_pose_mm_deg"][3] += .01
+        with self.assertRaisesRegex(ValueError, "Configured TCP"):
+            check(rows + [rotated])
+
+    def test_stop_uses_joint_positions_on_every_axis(self):
+        packet = self.fake.feedback
+        packet.joint_state.qd_target = [0.] * 6
+        packet.tcp_speed_target = FakePose([0.] * 6)
+
+        def run(axis, rate, displacement=lambda i: 0.):
+            rows = []
+            for i in range(130):
+                packet.joint_state.qd_actual = [0.] * 6
+                packet.joint_state.qd_actual[axis] = rate(i)
+                packet.joint_state.q_actual = [0.] * 6
+                packet.joint_state.q_actual[axis] = displacement(i)
+                rows.append(self.motion_sample(i))
+            return self.motion_window(rows, length=80).covers(rows[-1]["received_at"])
+
+        for axis in range(6):
+            with self.subTest(axis=axis):
+                self.assertTrue(run(axis, lambda i: -.09 if i in (22, 23) else .01))
+                self.assertTrue(run(axis, lambda i: -.21 if i == 129 else 0.))
+                self.assertTrue(run(axis, lambda i: -.21 if i % 2 else .24))
+                with self.assertRaisesRegex(ValueError, "unstable joint"):
+                    run(axis, lambda i: .01, lambda i: .171 if i == 62 else 0.)
+
+    def test_joint_motion_cannot_hide_feedback_loss(self):
+        packet = self.fake.feedback
+        packet.joint_state.qd_target = [0.] * 6
+        packet.tcp_speed_target = FakePose([0.] * 6)
+        rows = [self.motion_sample(i) for i in range(126)]
+        packet.joint_state.qd_actual[0] = .12
+        rows.append(self.motion_sample(126))
+        packet.joint_state.qd_actual[0] = 0.
+        window = self.motion_window(rows)
+        self.assertTrue(window.covers(1))
+        with self.assertRaisesRegex(ValueError, "missing"):
+            window.add([self.motion_sample(128)])
+        with self.assertRaisesRegex(ValueError, "interrupted"):
+            window.add([self.motion_sample(127, stamp=1.12)])
+
+    def test_stable_pose_cannot_override_speed_limits(self):
         self.simulated_clock()
         self.fake.feedback.joint_state.qd_actual = [.11] * 6
         self.fake.feedback.tcp_speed_actual = FakePose([.71] * 6)
@@ -205,9 +315,29 @@ class RobotTests(unittest.TestCase):
         self.assertFalse(robot.status()["ready"])
         robot.verify_feedback_pose()
         target = [105, 200, 300, 180, 0, 0]
-        robot.move_flange(target, 5, pose_stability=True, expected_start=self.fake.pose)
-        self.assertEqual(robot.read_flange_pose(), target)
+        with self.assertRaisesRegex(RobotError, "speed limit"):
+            robot.move_flange(target, 5, pose_stability=True, expected_start=self.fake.pose)
+        self.assertFalse(any(isinstance(c, tuple) and c[0] == "MovL" for c in self.fake.calls))
         self.assertNotIn("Stop", self.fake.calls)
+
+    def test_signed_feedback_limits_apply_to_each_axis(self):
+        robot = self.robot(feedback_only=True)
+        for i in range(6):
+            tcp = self.fake.feedback.tcp_speed_actual.values
+            joints = self.fake.feedback.joint_state.qd_actual
+            for speed, limit in ((tcp, 0.1), (joints, 0.05)):
+                for sign in (-1, 1):
+                    speed[i] = sign * limit
+                    self.fake.tick()
+                    self.assertTrue(robot.status()["stationary"])
+                    speed[i] = sign * (limit + 1e-12)
+                    self.fake.tick()
+                    row = robot.capture_feedback()[0]["state"]
+                    self.assertFalse(row["stationary"])
+                    details = row["stationarity_details"]
+                    self.assertEqual(details["tcp_linear_mm_s"] + details["tcp_angular_raw"], tcp)
+                    self.assertEqual(details["joint_speed_deg_s"], joints)
+                    speed[i] = 0
 
     def test_test_motion_rejects_image_pose_mismatch_before_send(self):
         self.simulated_clock()
@@ -255,11 +385,11 @@ class RobotTests(unittest.TestCase):
         self.fake.command_id = 2 ** 60
         self.robot().move_flange([105, 200, 300, 180, 0, 0], 10, timeout_s=1)
 
-    def test_rejected_motion_requests_stop_and_does_not_retry(self):
+    def test_explicit_rejection_needs_no_stop_and_does_not_retry(self):
         self.fake.motion_reply = "-2,{},MovL();"
         with self.assertRaisesRegex(RobotError, "ErrorID=-2"):
             self.robot().move_flange([105, 200, 300, 180, 0, 0], 10)
-        self.assertEqual(self.fake.calls.count("Stop"), 1)
+        self.assertNotIn("Stop", self.fake.calls)
         self.assertEqual(sum(isinstance(c, tuple) and c[0] == "MovL" for c in self.fake.calls), 1)
 
     def test_timeout_stops_instead_of_returning_on_accepted_command(self):
@@ -408,8 +538,8 @@ class RobotTests(unittest.TestCase):
 
     def test_feedback_only_activity_modes_and_fault_flags_block_capture(self):
         robot = self.robot(feedback_only=True)
-        for field, invalid in (("running_status", 1), ("run_queued_cmd", 1),
-                               ("pause_cmd_flag", 1), ("drag_status", 2), ("jog_status", 1),
+        for field, invalid in (("running_status", 1),
+                               ("pause_cmd_flag", 1), ("robot_mode", 8),
                                ("robot_mode", 6), ("robot_mode", 7), ("robot_mode", 9),
                                ("robot_mode", 11), ("error_status", True), ("collision_state", 1)):
             original = getattr(self.fake.feedback, field)
@@ -427,6 +557,19 @@ class RobotTests(unittest.TestCase):
         self.fake.feedback.tcp_speed_actual = SimpleNamespace(to_list=lambda: [0.11] + [0] * 5)
         self.fake.tick()
         self.assertFalse(robot.status()["stationary"])
+
+    def test_queue_and_script_values_alone_do_not_indicate_motion(self):
+        robot = self.robot(feedback_only=True)
+        for queued, program in ((1, 0.), (0, 1.), (1, 1.)):
+            with self.subTest(queued=queued, program=program):
+                self.fake.feedback.run_queued_cmd = queued
+                self.fake.feedback.program_state = program
+                self.fake.tick()
+                state = robot.status()
+                self.assertTrue(state["capture_idle"])
+                self.assertTrue(state["stationary"])
+                self.assertFalse(state["ready"])
+                self.assertEqual(state["stationarity_details"]["run_queued_cmd"], queued)
 
     def test_stationarity_diagnostics_in_both_modes(self):
         for feedback_only in (False, True):
@@ -462,6 +605,25 @@ class RobotTests(unittest.TestCase):
         self.assertEqual(reread["flange_pose_mm_deg"], retained["flange_pose_mm_deg"])
         self.assertEqual(reread["state"]["stationarity_details"], retained["state"]["stationarity_details"])
 
+    def test_history_rejects_queue_changes_and_unknown_activity_between_reads(self):
+        robot = self.robot()
+        cursor = robot.capture_feedback()[0]["sequence"]
+        self.fake.feedback.current_command_id += 1
+        self.fake.tick()
+        self.fake.tick()
+        rows = robot.capture_feedback(cursor)
+        self.assertEqual([r["state"]["capture_idle"] for r in rows], [False, True])
+        for field, value in (("program_state", None), ("program_state", float("nan")),
+                             ("program_state", float("inf")), ("current_command_id", 13.0)):
+            previous = getattr(self.fake.feedback, field)
+            setattr(self.fake.feedback, field, value)
+            self.fake.tick()
+            self.assertFalse(robot.capture_feedback()[0]["state"]["stationary"])
+            setattr(self.fake.feedback, field, previous)
+        del self.fake.feedback.program_state
+        self.fake.tick()
+        self.assertFalse(robot.capture_feedback()[0]["state"]["capture_idle"])
+
     def test_capture_history_never_reads_dashboard_even_on_command_capable_adapter(self):
         robot = self.robot()
 
@@ -484,9 +646,9 @@ class RobotTests(unittest.TestCase):
         robot = self.robot(feedback_only=True)
         first = robot.capture_feedback()[0]
         self.fake.tick()
-        self.fake.feedback.drag_status = 1
+        self.fake.feedback.robot_mode = 6
         self.fake.tick()
-        self.fake.feedback.drag_status = 0
+        self.fake.feedback.robot_mode = 5
         self.fake.tick()
         records = robot.capture_feedback(first["sequence"])
         self.assertEqual([r["sequence"] for r in records], [2, 3, 4])

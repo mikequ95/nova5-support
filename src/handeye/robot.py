@@ -19,11 +19,15 @@ import re
 import sys
 import threading
 import time
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 
 class RobotError(RuntimeError):
     """Unexpected protocol, controller state, or motion completion failure."""
+
+
+class MotionRejected(RobotError):
+    """A matching controller reply explicitly refused MovL."""
 
 
 def _load_sdk(sdk_path: str | None):
@@ -53,8 +57,9 @@ def _reply(raw: str, command: str) -> str:
     """Parse the result braces, never numbers in the echoed command arguments."""
     if not isinstance(raw, str):
         raise RobotError(f"{command}: expected a text response")
+    rejected = MotionRejected if command == "MovL" else RobotError
     if raw.strip().lower() == "control mode is not tcp":
-        raise RobotError(
+        raise rejected(
             f"{command}: robot is not in TCP/IP control mode; the controller rejected the command. "
             "TCP/IP here means the control mode, not the gripper TCP tool center point. "
             "Use read-only feedback for capture; select the control mode on site before motion. The program never switches it automatically."
@@ -77,7 +82,7 @@ def _reply(raw: str, command: str) -> str:
         raise RobotError(f"{command}: malformed or mismatched response {raw!r}")
     code = int(prefix.group(1))
     if code:
-        raise RobotError(f"{command}: controller rejected command (ErrorID={code})")
+        raise rejected(f"{command}: controller rejected command (ErrorID={code})")
     return raw[start:end].strip()
 
 
@@ -152,10 +157,22 @@ class DobotRobot:
     socket receive timeouts; Stop is a best-effort controller command, not an E-stop.
     """
 
-    def __init__(self, config: dict[str, Any], *, feedback_only: bool = False):
+    def __init__(self, config: dict[str, Any], *, feedback_only: bool = False, tcp_offset=None):
+        from .capture import Stationarity
+
+        self._stationarity = Stationarity.from_robot(config)
         if type(feedback_only) is not bool:
             raise RobotError("feedback_only must be a boolean")
         self._feedback_only = feedback_only
+        self._expected_robot_type = config.get("expected_robot_type")
+        if self._expected_robot_type is not None and (
+                type(self._expected_robot_type) is not int or not 1 <= self._expected_robot_type <= 255):
+            raise RobotError("expected_robot_type must be an integer from 1 to 255")
+        self._model_mismatch = False
+        self._tcp_offset = tcp_offset
+        self._pose_stability = config.get("pose_stability", False)
+        if type(self._pose_stability) is not bool:
+            raise RobotError("robot.pose_stability must be a boolean")
         self._feedback_connection = None
         self._feedback_monitor_started = False
         host = config.get("host")
@@ -224,28 +241,42 @@ class DobotRobot:
 
     def _on_feedback(self, feedback):
         with self._feedback_lock:
+            previous_id = getattr(self._feedback, "current_command_id", None)
             self._received_at = time.monotonic()
             try:
-                self._feedback = copy.deepcopy(feedback)
+                if self._expected_robot_type is not None:
+                    # A later packet cannot establish that the same arm stayed connected.
+                    code = getattr(feedback, "robot_type", None)
+                    if (type(code) is not int or not -128 <= code <= 255
+                            or code % 256 != self._expected_robot_type):
+                        self._model_mismatch = True
+                if self._model_mismatch:
+                    self._feedback = RobotError("Unexpected V4 robot type. Check the controller and reconnect")
+                else:
+                    self._feedback = copy.deepcopy(feedback)
             except Exception as exc:
                 # Retain a failed sample too, so a later good packet cannot hide
                 # an invalid interval from capture_feedback().
                 self._feedback = RobotError(f"Cannot copy V4 feedback sample: {exc}")
             self._feedback_sequence += 1
-            self._feedback_history.append(
-                (self._feedback_sequence, self._received_at, self._feedback)
-            )
+            # Retain transitions across history reads, even after the preceding packet expires.
+            changed = previous_id is not None and previous_id != getattr(self._feedback, "current_command_id", None)
+            self._feedback_history.append((self._feedback_sequence, self._received_at, self._feedback, changed))
 
     def _snapshot(self):
+        feedback, received_at, _ = self._snapshot_entry()
+        return feedback, received_at
+
+    def _snapshot_entry(self):
         if self._closed:
             raise RobotError("Robot connection is closed")
         with self._feedback_lock:
-            feedback, received_at = self._feedback, self._received_at
+            feedback, received_at, sequence = self._feedback, self._received_at, self._feedback_sequence
         if feedback is None or time.monotonic() - received_at > self._max_age:
             raise RobotError("No fresh V4 feedback; check controller/SDK compatibility and port")
         if isinstance(feedback, RobotError):
             raise feedback
-        return feedback, received_at
+        return feedback, received_at, sequence
 
     def _verify_frames(self, feedback=None, *, feedback_only=False):
         if feedback is None:
@@ -286,7 +317,7 @@ class DobotRobot:
         return _numbers(_reply(self._sdk.robot_control.GetAngle(), "GetAngle"), 6, "GetAngle")
 
     def status(self) -> dict[str, Any]:
-        feedback, received_at = self._snapshot()
+        feedback, received_at, sequence = self._snapshot_entry()
         if self._feedback_only:
             self._verify_frames(feedback)
             mode = None
@@ -295,13 +326,21 @@ class DobotRobot:
             control = self._sdk.robot_control
             mode = _integer(_reply(control.RobotMode(), "RobotMode"), "RobotMode")
             errors = _errors(_reply(control.GetErrorID(), "GetErrorID"))
-            feedback, received_at = self._snapshot()
-        return self._feedback_state(feedback, received_at, mode=mode, errors=errors,
-                                    feedback_only=self._feedback_only)
+            feedback, received_at, sequence = self._snapshot_entry()
+        state = self._feedback_state(feedback, received_at, mode=mode, errors=errors, limits=self._stationarity,
+                                     feedback_only=self._feedback_only, pose_stability=self._pose_stability)
+        state["sequence"] = sequence
+        state["current_command_id"] = getattr(feedback, "current_command_id", None)
+        return state
 
     @staticmethod
-    def _feedback_state(feedback, received_at, *, mode=None, errors=None, feedback_only=True):
+    def _feedback_state(feedback, received_at, *, mode=None, errors=None, feedback_only=True,
+                        pose_stability=False, command_changed=False, limits=None):
         """Derive state from one packet; never send a command or fetch another packet."""
+        if limits is None:
+            from .capture import DEFAULT_STATIONARITY
+            limits = DEFAULT_STATIONARITY
+
         try:
             joint_speed = _pose(feedback.joint_state.qd_actual, "joint speeds")
             tcp_speed = _pose(feedback.tcp_speed_actual.to_list(), "TCP speeds")
@@ -311,18 +350,34 @@ class DobotRobot:
             if feedback_only:
                 mode = feedback_mode
             activity = {key: getattr(feedback, key) for key in
-                        ("running_status", "run_queued_cmd", "pause_cmd_flag", "drag_status", "jog_status")}
-            flags = {**activity, "error_status": feedback.error_status,
+                        ("running_status", "pause_cmd_flag", "drag_status", "jog_status")}
+            flags = {**activity, "run_queued_cmd": feedback.run_queued_cmd, "error_status": feedback.error_status,
                      "collision_state": feedback.collision_state, "enable_status": feedback.enable_status}
-            if any(not isinstance(v, int) or v < 0 for v in flags.values()):
+            if (any(not isinstance(v, int) or v < 0 for v in flags.values())
+                    or feedback.enable_status not in (0, 1)):
                 raise RobotError("Invalid V4 feedback state flag")
-            no_activity = not any(activity.values())
+            command = getattr(feedback, "current_command_id", None)
+            program = getattr(feedback, "program_state", None)
+            no_activity = (not feedback.running_status and not feedback.pause_cmd_flag and not command_changed
+                           and type(command) is int and command >= 0
+                           and type(program) in (int, float) and math.isfinite(program))
             fault = bool(errors or feedback.error_status or feedback.collision_state or mode in (9, 11))
             max_joint_speed = max(abs(v) for v in joint_speed)
             max_tcp_speed = max(abs(v) for v in tcp_speed)
-            capture_idle = mode in (4, 5) and feedback_mode == mode and no_activity and not fault
-            stationary = capture_idle and max_joint_speed <= 0.05 and max_tcp_speed <= 0.1
             enabled = bool(feedback.enable_status)
+            capture_idle = mode in (4, 5) and feedback_mode == mode and no_activity and not fault
+            joint_limit, tcp_limit = limits.joint_speed_limit_deg_s, limits.linear_speed_limit_mm_s
+            angular_ok = max(map(abs, tcp_speed[3:])) <= limits.angular_speed_limit_raw
+            stationary = (capture_idle and enabled == (mode == 5)
+                          and max_joint_speed <= joint_limit and max(map(abs, tcp_speed[:3])) <= tcp_limit
+                          and angular_ok)
+            linear, joints = [], []
+            if (pose_stability and capture_idle and mode == 5 and enabled
+                    and not any(_pose(feedback.joint_state.qd_target, "joint targets"))
+                    and not any(_pose(feedback.tcp_speed_target.to_list(), "TCP speed targets"))):
+                joints = _pose(feedback.joint_state.q_actual, "actual feedback joints")
+                if angular_ok:
+                    linear = tcp_speed[:3]
         except AttributeError as exc:
             raise RobotError("Incomplete V4 feedback; refusing to infer motion status") from exc
         return {
@@ -330,14 +385,19 @@ class DobotRobot:
             "error": fault, "enabled": enabled, "stationary": stationary,
             "capture_idle": capture_idle,
             "ready": not feedback_only and mode == 5 and enabled and stationary and not fault,
+            "tcp_linear_mm_s": linear,
+            "joint_position_deg": joints, "joint_speed_deg_s": joint_speed,
             "source": "feedback" if feedback_only else "dashboard+feedback",
             "feedback_only": feedback_only,
             "stationarity_details": {
-                "mode": mode, "feedback_mode": feedback_mode, **activity,
+                "mode": mode, "feedback_mode": feedback_mode, **activity, "run_queued_cmd": feedback.run_queued_cmd,
                 "error_status": bool(feedback.error_status), "collision_state": feedback.collision_state,
+                "joint_speed_deg_s": joint_speed,
+                "tcp_linear_mm_s": tcp_speed[:3], "tcp_angular_raw": tcp_speed[3:],
                 "max_joint_speed_deg_s": max_joint_speed,
                 "max_tcp_speed_component": max_tcp_speed,
-                "joint_speed_limit_deg_s": 0.05, "tcp_speed_component_limit": 0.1,
+                "joint_speed_limit_deg_s": joint_limit, "tcp_speed_component_limit": tcp_limit,
+                "angular_speed_limit_raw": limits.angular_speed_limit_raw,
             },
             "feedback_age_s": time.monotonic() - received_at,
             "feedback_received_at": received_at,
@@ -368,7 +428,7 @@ class DobotRobot:
                     raise RobotError("after_sequence is newer than the latest feedback packet")
                 selected = [entry for entry in self._feedback_history if entry[0] > after_sequence]
         records = []
-        for sequence, received_at, feedback in selected:
+        for sequence, received_at, feedback, changed in selected:
             try:
                 if isinstance(feedback, RobotError):
                     raise feedback
@@ -379,7 +439,9 @@ class DobotRobot:
                 timestamp = getattr(feedback, "timestamp", None)
                 if type(timestamp) is not int or timestamp < 0:
                     raise RobotError("Missing or invalid V4 feedback controller timestamp")
-                state = self._feedback_state(feedback, received_at)
+                state = self._feedback_state(feedback, received_at, pose_stability=self._pose_stability,
+                                             limits=self._stationarity,
+                                             command_changed=after_sequence is not None and changed)
             except (RobotError, AttributeError) as exc:
                 raise RobotError(f"Invalid capture feedback sample {sequence}: {exc}") from exc
             records.append({
@@ -390,12 +452,10 @@ class DobotRobot:
         return records
 
     def _at_target(self, actual, target):
-        distance = math.sqrt(sum((a - b) ** 2 for a, b in zip(actual[:3], target[:3])))
-        # Conservative Euler check: equivalent alternative Euler representations
-        # may time out, but cannot be incorrectly accepted as a different pose.
-        angle = max(abs((a - b + 180.0) % 360.0 - 180.0)
-                    for a, b in zip(actual[3:], target[3:]))
-        return distance <= self._position_tolerance and angle <= self._angle_tolerance
+        from .geometry import pose_to_transform
+        from .workflow import within_arrival_tolerance
+        return within_arrival_tolerance(pose_to_transform(actual), pose_to_transform(target),
+                                        self._position_tolerance, self._angle_tolerance)
 
     def verify_feedback_pose(self):
         """Cross-check the command interface against actual feedback, without writes."""
@@ -413,37 +473,83 @@ class DobotRobot:
             raise RobotError(f"Dashboard/feedback pose mismatch: {distance:.3f} mm / {angle:.3f} deg")
         return actual
 
-    @staticmethod
-    def _enabled_idle(state):
+    def _enabled_idle(self, state):
         if not (state["capture_idle"] and state["enabled"] and state["mode"] == 5):
             raise RobotError("Robot must be enabled, idle, outside drag mode and free of alarms; complete these settings on site")
+        if self._pose_stability:
+            if not state["tcp_linear_mm_s"]:
+                raise RobotError("Ineligible motion sample: check target speeds and angular rates")
+        elif not state["stationary"]:
+            d = state["stationarity_details"]
+            raise RobotError(
+                f"Stationary speed limit exceeded: TCP XYZ mm/s {d['tcp_linear_mm_s']}, "
+                f"Rx/Ry/Rz raw {d['tcp_angular_raw']}, joint deg/s {d['joint_speed_deg_s']}"
+            )
 
-    def wait_enabled_still(self, timeout_s=3.0, cancel_event=None):
-        """Use a continuous pose window for the explicitly requested first-use test.
+    def _extend_still(self, window):
+        # Include packets received while Dashboard queries were in flight.
+        self._enabled_idle(self.status())
+        window.add(self.capture_feedback(after_sequence=window.last["sequence"]))
+        window.check_fresh(time.monotonic())
 
-        This handles measured idle velocity-estimate noise without accepting
-        active motion, stale feedback, transient faults or moving actual poses.
-        """
+    def _still_window(self, timeout_s=3.0, cancel_event=None, start_sequence=None, *, arrival=False):
         from .capture import CaptureStability
         timeout = self._positive({"timeout": timeout_s}, "timeout", 3.0)
         deadline = time.monotonic() + timeout
-        self._enabled_idle(self.status())
-        window = CaptureStability(self.capture_feedback()[0], self._enabled_idle)
+        # Recheck the controller's own continuous history across IK and guard
+        # checks. Arrival still needs independent evidence after reaching target.
+        rows = self.capture_feedback(None if start_sequence is None else start_sequence - 1)
+        if not rows or (start_sequence is not None and rows[0]["sequence"] != start_sequence):
+            raise RobotError("Missing initial sample for the motion check")
+        window = CaptureStability(rows[0], self._enabled_idle, pose_stability=self._pose_stability,
+                                  tcp_offset=self._tcp_offset, normal_motion=True, limits=self._stationarity)
+        window.add(rows[1:])
+        start = window.last["received_at"] if arrival else window.first["received_at"]
+        required = window.min_samples + (window.samples - 1 if arrival else 0)
+        window.check_fresh(time.monotonic())
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 raise RobotError("Motion cancelled while checking stability")
-            self._enabled_idle(self.status())
-            window.add(self.capture_feedback(after_sequence=window.last["sequence"]))
-            window.check_fresh(time.monotonic())
-            if window.covers(window.first["received_at"] + window.min_duration_s):
-                return window.last_transform
+            self._extend_still(window)
+            if cancel_event is not None and cancel_event.is_set():
+                raise RobotError("Motion cancelled while checking stability")
             if time.monotonic() >= deadline:
                 raise RobotError("Timed out waiting for a complete stationary feedback window")
+            if (window.samples >= required and window.last["received_at"] - start >= window.min_duration_s
+                    and window.covers(start)):
+                return window
             time.sleep(self._poll)
 
-    def move_flange(self, pose: Sequence[float], speed_mm_s: float, timeout_s: float = 30,
+    def wait_enabled_still(self, timeout_s=3.0, cancel_event=None):
+        """Require enabled, idle, speed-limited feedback and a continuous stable pose."""
+        return self._still_window(timeout_s, cancel_event).last_transform
+
+    @staticmethod
+    def _motion_idle(state):
+        from .capture import motion_idle
+        return state["enabled"] and motion_idle(state)
+
+    def _wait_motion_idle(self, cancel_event):
+        deadline = time.monotonic() + 3.0
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise RobotError("Motion cancelled before submission")
+            state = self.status()
+            if not (state["capture_idle"] and state["enabled"] and state["mode"] == 5):
+                raise RobotError("Robot is not enabled and idle")
+            if time.monotonic() >= deadline:
+                raise RobotError("Timed out waiting for joint speeds below 0.5 deg/s")
+            if self._motion_idle(state):
+                return
+            time.sleep(self._poll)
+
+    def move_flange(self, pose: Sequence[float], speed_mm_s: float, timeout_s: float = 100,
                     cancel_event: threading.Event | None = None, *, pose_stability: bool = False,
-                    expected_start: Sequence[float] | None = None) -> None:
+                    expected_start: Sequence[float] | None = None,
+                    start_sequence: int | None = None,
+                    before_submit: Callable[[], None] | None = None,
+                    on_dispatch: Callable[[], None] | None = None,
+                    on_stop_acknowledged: Callable[[], None] | None = None) -> None:
         if self._feedback_only:
             raise RobotError("Feedback-only connection cannot send motion commands")
         target = _pose(pose, "flange target")
@@ -451,7 +557,7 @@ class DobotRobot:
             raise RobotError("pose_stability must be a boolean")
         expected = _pose(expected_start, "expected start") if expected_start is not None else None
         speed = self._positive({"speed": speed_mm_s}, "speed", 1)
-        timeout = self._positive({"timeout": timeout_s}, "timeout", 30)
+        timeout = self._positive({"timeout": timeout_s}, "timeout", 100)
         # The official method annotates speed as int (mm/s). Reject fractions
         # instead of silently rounding a requested speed.
         if speed != int(speed):
@@ -463,31 +569,59 @@ class DobotRobot:
                 raise RobotError("Motion cancelled before submission")
             self._verify_frames()
             if pose_stability:
-                settled = self.wait_enabled_still(cancel_event=cancel_event)
-                if expected is not None:
-                    from .geometry import pose_to_transform
-                    from .workflow import pose_distance
-                    distance, angle = pose_distance(settled, pose_to_transform(expected))
-                    if distance > 0.2 or angle > 0.1:
-                        raise RobotError("Arm moved since the selected image; refresh before executing")
-            else:
-                initial = self.status()
-                if not initial["ready"]:
-                    raise RobotError(f"Robot is not enabled and idle: {initial}")
+                start = self._still_window(cancel_event=cancel_event, start_sequence=start_sequence)
             # Verify queue query support before submitting any motion.
             _integer(_reply(self._sdk.motion.GetCurrentCommandID(), "GetCurrentCommandID"),
                      "GetCurrentCommandID")
+            if pose_stability:
+                settled = start.last_transform
+                self._extend_still(start)
+            if pose_stability:
+                deadline = time.monotonic() + 3.0
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RobotError("Motion cancelled before submission")
+                    if before_submit is not None:
+                        before_submit()
+                    # Cover the guard check itself. Never retry a physical command.
+                    start.add(self.capture_feedback(after_sequence=start.last["sequence"]))
+                    start.check_fresh(time.monotonic())
+                    if time.monotonic() >= deadline:
+                        raise RobotError("Timed out waiting for quiet feedback before submission")
+                    if start.covers(start.last["received_at"]):
+                        break
+                    # Read the next feedback batch without another Dashboard round trip.
+                    time.sleep(self._poll)
+            else:
+                self._wait_motion_idle(cancel_event)
+                if before_submit is not None:
+                    before_submit()
+            if pose_stability and expected is not None:
+                from .geometry import pose_to_transform
+                from .workflow import pose_distance
+                anchor = pose_to_transform(expected)
+                for observed in (settled, start.last_transform):
+                    distance, angle = pose_distance(observed, anchor)
+                    if distance > start.position_limit_mm or angle > start.rotation_limit_deg:
+                        raise RobotError("Arm moved since the selected image; refresh before executing")
             if cancel_event is not None and cancel_event.is_set():
                 raise RobotError("Motion cancelled before submission")
             deadline = time.monotonic() + timeout
+            feedback, received = self._snapshot()
+            if not pose_stability and not self._motion_idle(self._feedback_state(feedback, received)):
+                raise RobotError("Robot is not enabled and idle at submission")
+            # The final feedback checks can still reject after before_submit.
+            if on_dispatch is not None:
+                on_dispatch()
             sent_at = time.monotonic()
             self._motion_active = True
+            command_id = None
             try:
                 raw = self._sdk.motion.MovL(target, self._cartesian, user=0, tool=0,
                                            speed=int(speed), cp=0)
                 command_id = _integer(_reply(raw, "MovL"), "MovL")
                 settled_count = 0
-                last_settled_feedback = 0.0
+                missed_target = False
                 while time.monotonic() < deadline:
                     if cancel_event is not None and cancel_event.is_set():
                         raise RobotError("Motion cancelled")
@@ -503,46 +637,77 @@ class DobotRobot:
                         raise RobotError(f"Motion interrupted by controller state: {state}")
                     if current_id > command_id:
                         raise RobotError("Unexpected later queue ID; another client may be commanding motion")
-                    settled_state = (state["capture_idle"] and state["enabled"] and state["mode"] == 5
-                                     if pose_stability else state["ready"])
-                    if (current_id == command_id and settled_state
-                            and state["feedback_received_at"] > sent_at):
+                    if pose_stability:
+                        settled_state = (state["capture_idle"] and state["enabled"] and state["mode"] == 5
+                                         and state["feedback_received_at"] > sent_at)
+                    else:
+                        # V4 identifies the executing command in the feedback packet itself.
+                        settled_state = (state["current_command_id"] == command_id
+                                         and time.monotonic() - sent_at >= .25 and self._motion_idle(state))
+                    missed_target = False
+                    if current_id == command_id and settled_state:
                         actual = self.read_flange_pose()
                         if self._at_target(actual, target):
                             if pose_stability:
-                                remaining = deadline - time.monotonic()
-                                if remaining <= 0:
-                                    raise RobotError("Motion timed out before stable arrival")
-                                self.wait_enabled_still(timeout_s=min(3.0, remaining), cancel_event=cancel_event)
-                                final_id = _integer(_reply(self._sdk.motion.GetCurrentCommandID(),
-                                                          "GetCurrentCommandID"), "GetCurrentCommandID")
-                                if final_id != command_id:
-                                    raise RobotError("Queue ID changed during arrival verification")
-                                if self._at_target(self.read_flange_pose(), target):
-                                    return
-                                raise RobotError("Actual pose changed during arrival verification")
-                            if state["feedback_received_at"] > last_settled_feedback:
-                                settled_count += 1
-                                last_settled_feedback = state["feedback_received_at"]
-                            if settled_count >= 2:
+                                self._confirm_arrival(state, target, command_id, deadline, cancel_event)
+                                return
+                            # GetPose and the queue ID are queried anew on each poll.
+                            settled_count += 1
+                            if settled_count >= 3:
                                 return
                         else:
+                            if not pose_stability and time.monotonic() - sent_at > 2.0:
+                                raise RobotError("Controller idle but actual pose outside arrival tolerance")
+                            missed_target = True
                             settled_count = 0
                     else:
                         settled_count = 0
                     time.sleep(self._poll)
+                if missed_target:
+                    raise RobotError("Controller idle but actual pose outside arrival tolerance")
                 raise RobotError(f"Motion timed out after {timeout:g}s before verified arrival")
+            except MotionRejected:
+                raise
             except BaseException as exc:
                 try:
                     self.stop()
                 except Exception as stop_exc:
                     if hasattr(exc, "add_note"):
                         exc.add_note(f"Stop also failed: {stop_exc}; use the physical stop if needed")
+                else:
+                    # A lost MovL reply leaves the original write uncertain even after Stop.
+                    if command_id is not None and on_stop_acknowledged is not None:
+                        on_stop_acknowledged()
                 raise
             finally:
                 self._motion_active = False
         finally:
             self._move_lock.release()
+
+    def _confirm_arrival(self, state, target, command_id, deadline, cancel_event):
+        self._enabled_idle(state)
+        deadline = min(deadline, time.monotonic() + 3.0)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RobotError("Motion timed out before stable arrival")
+        window = self._still_window(remaining, cancel_event, state["sequence"], arrival=True)
+        while True:
+            final_id = _integer(_reply(self._sdk.motion.GetCurrentCommandID(),
+                                       "GetCurrentCommandID"), "GetCurrentCommandID")
+            if final_id != command_id:
+                raise RobotError("Queue ID changed during arrival verification")
+            final = self.read_flange_pose()
+            self._extend_still(window)
+            if cancel_event is not None and cancel_event.is_set():
+                raise RobotError("Motion cancelled during arrival verification")
+            if time.monotonic() >= deadline:
+                raise RobotError("Motion timed out during arrival verification")
+            for actual in (final, window.last["flange_pose_mm_deg"]):
+                if not self._at_target(actual, target):
+                    raise RobotError("Actual pose changed during arrival verification")
+            if window.covers(state["feedback_received_at"]):
+                return
+            time.sleep(self._poll)
 
     def stop(self) -> None:
         if self._feedback_only:

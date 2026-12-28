@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import warnings
 
-import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
@@ -102,6 +101,8 @@ def intersect_pixel_plane(pixel, K, dist, T_base_camera, plane_normal, plane_off
         raise ValueError("Plane normal must be nonzero and plane offset finite")
     normal = normal / length
     offset = float(plane_offset_mm) / length
+    import cv2
+
     normalized = cv2.undistortPoints(point.reshape(1, 1, 2), matrix, distortion).reshape(2)
     direction = camera[:3, :3] @ np.array([normalized[0], normalized[1], 1.0])
     direction = direction / np.linalg.norm(direction)

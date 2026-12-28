@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 from scipy.spatial.transform import Rotation
@@ -21,18 +24,40 @@ def read_json(path):
 def save_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    # The deployment rejects group-writable files, including on shared workstations.
+    stream = NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False)
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.write("\n")
+        temporary.replace(path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
+def trusted_json(path):
+    """Use one open file for the permission check, data and digest."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid not in (0, os.geteuid())
+                or info.st_mode & 0o022):
+            raise ValueError("Use a trusted JSON file without group or other writes")
+        data = stream.read()
+    return json.loads(data), hashlib.sha256(data).hexdigest()
+
+
 def load_config(path):
-    path = Path(path).resolve()
-    config = read_json(path)
+    return _config_at(Path(path).resolve(), read_json(path))
+
+
+def _config_at(path, config):
     config["_root"] = str(path.parent)
     config["_path"] = str(path)
     sdk = config["robot"].get("sdk_path")
@@ -62,8 +87,10 @@ def tcp_transform(config):
 
 
 def load_intrinsics(config):
-    path = resolve(config, config["files"]["intrinsics"])
-    data = read_json(path)
+    return _intrinsics(config, read_json(resolve(config, config["files"]["intrinsics"])))
+
+
+def _intrinsics(config, data):
     if board_spec(data["board"]) != board_spec(config["board"]):
         raise ValueError("Printed board geometry changed; recalibrate")
     if data["image_size"] != [config["camera"]["width"], config["camera"]["height"]]:
@@ -75,8 +102,12 @@ def load_intrinsics(config):
 
 
 def load_handeye(config):
-    data = read_json(resolve(config, config["files"]["handeye"]))
-    if data.get("intrinsics_sha256") != digest(resolve(config, config["files"]["intrinsics"])):
+    return _handeye(config, read_json(resolve(config, config["files"]["handeye"])),
+                    digest(resolve(config, config["files"]["intrinsics"])))
+
+
+def _handeye(config, data, intrinsics_hash):
+    if data.get("intrinsics_sha256") != intrinsics_hash:
         raise ValueError("Hand-eye result belongs to different intrinsics; recalibrate")
     validate_transform(np.asarray(data["T_flange_camera"]))
     if data.get("quality_passed") is not True:
@@ -94,26 +125,83 @@ def load_handeye(config):
 
 
 def load_plane(config):
-    data = read_json(resolve(config, config["files"]["plane"]))
-    if data.get("handeye_sha256") != digest(resolve(config, config["files"]["handeye"])):
+    return _plane(config, read_json(resolve(config, config["files"]["plane"])),
+                  digest(resolve(config, config["files"]["handeye"])))
+
+
+def _plane(config, data, handeye_hash):
+    if data.get("handeye_sha256") != handeye_hash:
         raise ValueError("Work plane belongs to a different hand-eye calibration")
+    return validate_plane(config, data)
+
+
+def validate_plane(config, data):
+    """Check the base-frame table geometry independently of image projection."""
     n = np.asarray(data["normal"], dtype=float)
     if n.shape != (3,) or not np.all(np.isfinite(n)) or not np.isclose(np.linalg.norm(n), 1):
         raise ValueError("Work plane must have a finite unit normal")
     if not np.isfinite(data["offset_mm"]):
         raise ValueError("Invalid work plane offset")
     error = data["quality"]["reprojection_rms_px"]
-    if not np.isfinite(error) or error > config["validation"]["board_max_rms_px"]:
+    limit = config["validation"]["board_max_rms_px"]
+    if error < 0:
+        raise ValueError("Plane reprojection RMS cannot be negative")
+    if (type(limit) not in (int, float) or not np.isfinite(limit) or limit <= 0
+            or not np.isfinite(error) or error > limit):
         raise ValueError("Plane reprojection error exceeds current limit")
     return data
 
 
+def load_setup(path):
+    """Validate the calibration chain using the same bytes as its signature."""
+    path = Path(path)
+    raw, config_hash = trusted_json(path)
+    config = _config_at(path.resolve(), raw)
+    limits = config["validation"]
+    for key in ("intrinsics_max_rms_px", "board_max_rms_px",
+                "handeye_translation_rms_mm", "handeye_rotation_rms_deg"):
+        if type(limits[key]) not in (int, float) or not np.isfinite(limits[key]) or limits[key] <= 0:
+            raise ValueError("Calibration RMS limits must be finite and positive")
+    data, hashes = {}, {}
+    for name in ("intrinsics", "handeye", "plane"):
+        data[name], hashes[name] = trusted_json(path.parent / config["files"][name])
+    intrinsic = _intrinsics(config, data["intrinsics"])
+    handeye = _handeye(config, data["handeye"], hashes["intrinsics"])
+    plane = _plane(config, data["plane"], hashes["handeye"])
+    identity = config_hash, _signature(config, hashes)
+    if identity != (trusted_json(path)[1], setup_signature(config)):
+        raise ValueError("Calibration changed during validation")
+    return config, intrinsic, handeye, plane, identity
+
+
 def setup_signature(config):
     """Bind physical validation to this exact camera, TCP and calibration set."""
-    setup = {"files": {k: digest(resolve(config, config["files"][k])) for k in ("intrinsics", "handeye", "plane")},
+    return _signature(config, {k: trusted_json(Path(config["_root"]) / config["files"][k])[1]
+                               for k in ("intrinsics", "handeye", "plane")})
+
+
+def _signature(config, hashes):
+    setup = {"files": hashes,
              "tcp": tcp_transform(config).tolist(), "board": board_spec(config["board"]),
              "camera": config["camera"]}
     return hashlib.sha256(json.dumps(setup, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def check_validation(report, signature, config):
+    """Check the operator's record without treating a matching hash as a measurement."""
+    if not isinstance(report, dict) or report.get("setup_sha256") != signature:
+        raise ValueError("Independent validation is stale or belongs to another setup")
+    count = report.get("points")
+    error, tolerance = report.get("max_error_mm"), report.get("tolerance_mm")
+    note = report.get("operator_note")
+    if (type(count) is not int or count < 3
+            or any(type(v) not in (int, float) or not np.isfinite(v) for v in (error, tolerance))
+            or tolerance <= 0 or not 0 <= error <= tolerance
+            or not isinstance(note, str) or not note.strip()):
+        raise ValueError("Independent validation needs at least three points, an error within tolerance and a note")
+    recorded = {key: report[key] for key in WORKSPACE_KEYS if key in report}
+    if recorded != workspace_record(config):
+        raise ValueError("Independent validation does not match the configured workspace")
 
 
 def check_camera_identity(camera, intrinsics):
@@ -128,14 +216,64 @@ def pose_distance(a, b):
     return translation, angle
 
 
-def workspace_bounds(config, *, error_message="Set finite XYZ workspace_min_mm < workspace_max_mm"):
+MAX_MOVE_TIMEOUT_S = 300
+ARRIVAL_LIMITS = {"position_tolerance_mm": 1.0, "orientation_tolerance_deg": 1.0}
+
+
+def motion_speed_mm_s(value):
+    if type(value) not in (int, float) or not 1 <= value <= 50 or value != int(value):
+        raise ValueError("speed_mm_s must be a whole number from 1 to 50")
+    return int(value)
+
+
+def within_arrival_tolerance(actual, target, position_mm, rotation_deg):
+    distance, angle = pose_distance(actual, target)
+    # Converting an exact boundary rotation through matrices can round it down.
+    return distance <= position_mm and round(angle, 12) <= rotation_deg
+
+
+WORKSPACE_KEYS = ("workspace_min_mm", "workspace_max_mm", "tcp_workspace_min_mm", "tcp_workspace_max_mm")
+
+
+def workspace_bounds(config, *, tcp=False, error_message="Set finite XYZ workspace_min_mm < workspace_max_mm"):
+    """A separate TCP box overrides the legacy shared bounds only for the tool."""
     motion = config["motion"]
-    low = np.asarray(motion.get("workspace_min_mm"), dtype=float)
-    high = np.asarray(motion.get("workspace_max_mm"), dtype=float)
-    if (low.shape != (3,) or high.shape != (3,)
-            or not np.all(np.isfinite([low, high])) or not np.all(low < high)):
+    separate = tcp and any(key in motion for key in WORKSPACE_KEYS[2:])
+    keys = WORKSPACE_KEYS[2:] if separate else WORKSPACE_KEYS[:2]
+    values = [motion.get(key) for key in keys]
+    if any(not isinstance(v, list) or len(v) != 3 or
+           any(type(x) not in (int, float) for x in v) for v in values):
+        raise ValueError(error_message)
+    low, high = np.asarray(values, dtype=float)
+    if not np.all(np.isfinite([low, high])) or not np.all(low < high):
         raise ValueError(error_message)
     return low, high
+
+
+def workspace_record(config):
+    workspace_bounds(config)
+    workspace_bounds(config, tcp=True)
+    motion = config["motion"]
+    return {key: motion[key] for key in WORKSPACE_KEYS if key in motion}
+
+
+def check_motion_endpoints(config, **flanges):
+    """Check motion permission and both flange and TCP workspace bounds."""
+    if config["motion"].get("enabled") is not True:
+        raise ValueError("Set motion.enabled=true after verifying the installation")
+    flange_bounds = workspace_bounds(config)
+    tcp_bounds = workspace_bounds(config, tcp=True)
+    tcp = tcp_transform(config)
+    for label, transform in flanges.items():
+        flange = validate_transform(transform)
+        for point_name, point, (low, high) in (("flange", flange[:3, 3], flange_bounds),
+                                               ("TCP", (flange @ tcp)[:3, 3], tcp_bounds)):
+            outside = np.flatnonzero((point < low) | (point > high))
+            if outside.size:
+                axis = int(outside[0])
+                raise ValueError(
+                    f"{label} {point_name} {'XYZ'[axis]}={point[axis]:.3f} mm "
+                    f"outside workspace [{low[axis]:.3f}, {high[axis]:.3f}] mm")
 
 
 def plan_click(pixel, z_mm, T_base_flange, config, intrinsics, handeye, plane, orientation=None,
@@ -176,8 +314,8 @@ def plan_click(pixel, z_mm, T_base_flange, config, intrinsics, handeye, plane, o
             "T_base_tcp": target.tolist(), "T_base_flange": flange.tolist()}
 
 
-def require_motion(config, current_flange, plan):
-    """First version: short, fixed-orientation linear moves inside measured bounds."""
+def require_motion(config, current_flange, plan, *, signature=None):
+    """Check fixed-orientation linear moves against measured bounds."""
     if config["motion"].get("enabled") is not True:
         raise ValueError("motion.enabled must be explicitly set true after validation")
     if config["robot"].get("compatibility_verified") is not True:
@@ -186,14 +324,16 @@ def require_motion(config, current_flange, plan):
         raise ValueError("TCP must be physically verified before motion")
     if config["validation"].get("independent_validation_passed") is not True:
         raise ValueError("Independent physical calibration validation is required")
-    validation = read_json(resolve(config, "calibrations/validation.json"))
-    if validation.get("setup_sha256") != setup_signature(config):
-        raise ValueError("Physical validation is stale after calibration/TCP/camera changes")
     require_board(config)
     motion = config["motion"]
     if motion["workspace_min_mm"] is None or motion["workspace_max_mm"] is None:
         raise ValueError("Set measured workspace bounds before motion")
-    low, high = workspace_bounds(config, error_message="Invalid workspace bounds")
+    workspace_bounds(config, error_message="Invalid workspace bounds")
+    report, _ = trusted_json(Path(config["_root"]) / "calibrations/validation.json")
+    current_signature = setup_signature(config)
+    if signature is not None and signature != current_signature:
+        raise ValueError("Calibration changed since the selected image")
+    check_validation(report, current_signature, config)
     target = np.asarray(plan["T_base_flange"])
     current = np.asarray(current_flange)
     distance, angle = pose_distance(current, target)
@@ -201,15 +341,11 @@ def require_motion(config, current_flange, plan):
     if not np.isfinite(max_step) or max_step <= 0 or distance > max_step:
         raise ValueError(f"Move distance {distance:.2f} mm exceeds max_step_mm")
     if angle > 0.1:
-        raise ValueError("First version requires unchanged tool orientation; reacquire image")
-    tcp = tcp_transform(config)
-    # Fixed orientation makes TCP and flange paths straight; this bounds endpoints,
-    # not the arm links, fingers, camera or obstacles. This is not collision checking.
-    for label, matrix in (("current flange", current), ("target flange", target),
-                          ("current TCP", current @ tcp), ("target TCP", np.asarray(plan["T_base_tcp"]))):
-        if np.any(matrix[:3, 3] < low) or np.any(matrix[:3, 3] > high):
-            raise ValueError(f"{label} is outside configured workspace")
+        raise ValueError("Tool orientation changed. Reacquire the image.")
+    check_motion_endpoints(config, current=current, target=target)
+    if not np.allclose(target @ tcp_transform(config), plan["T_base_tcp"], atol=1e-6, rtol=0):
+        raise ValueError("TCP and compensated flange targets disagree")
     if type(motion["speed_mm_s"]) is not int or not 1 <= motion["speed_mm_s"] <= 20:
-        raise ValueError("First version speed_mm_s must be an integer from 1 to 20")
+        raise ValueError("speed_mm_s must be an integer from 1 to 20")
     if not np.isfinite(motion["timeout_s"]) or motion["timeout_s"] <= 0:
         raise ValueError("timeout_s must be finite and positive")

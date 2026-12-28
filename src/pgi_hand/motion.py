@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 """One explicitly enabled commissioning command; no queues of physical actions."""
+from dataclasses import dataclass
 import math
 
 from pgi_hand.protocol import write_position_once, read_before_deadline
 
 AXIS_NAME = "pgi_opening"
+MAX_OPENING_WIDTH_M = 0.080
 
 
 class MotionRejected(RuntimeError):
@@ -15,6 +17,47 @@ class MotionUnknown(RuntimeError):
     """Dispatch was committed; transmission may have started, so never retry or release."""
 
 
+@dataclass(frozen=True)
+class PGISettings:
+    """Expected register values, serial line and measured fingertip endpoints."""
+    force_setpoint_percent: int = 20
+    speed_setpoint_percent: int = 1
+    min_opening_width_m: float = 0.0
+    max_opening_width_m: float = MAX_OPENING_WIDTH_M
+    baudrate: int = 115200
+    slave_id: int = 1
+
+    def __post_init__(self):
+        for name, minimum, maximum in (("force_setpoint_percent", 20, 100),
+                                       ("speed_setpoint_percent", 1, 100), ("slave_id", 1, 247)):
+            value = getattr(self, name)
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise ValueError(f"{name} requires an integer from {minimum} to {maximum}")
+        if type(self.baudrate) is not int or self.baudrate not in (9600, 19200, 38400, 57600, 115200):
+            raise ValueError("Unsupported PGI baudrate")
+        low, high = self.min_opening_width_m, self.max_opening_width_m
+        if (type(low) not in (int, float) or type(high) not in (int, float)
+                or not 0 <= low < high <= MAX_OPENING_WIDTH_M
+                or high < math.nextafter(low + 0.001, 0.0)):
+            raise ValueError("PGI endpoints must span at least 1 mm within 0 to 0.080 m")
+
+    @classmethod
+    def from_config(cls, config):
+        values = config.get("gripper", {})
+        if not isinstance(values, dict) or values.keys() - vars(DEFAULTS).keys():
+            raise ValueError("Invalid gripper settings")
+        return cls(**values)
+
+    def check_setpoints(self, registers):
+        for name in ("force_setpoint_percent", "speed_setpoint_percent"):
+            value, expected = registers[name], getattr(self, name)
+            if type(value) is not int or value != expected:
+                raise MotionRejected(f"{name} must be {expected}; observed {value!r}")
+
+
+DEFAULTS = PGISettings()
+
+
 def target_from_request(targets):
     """Require one known normalized axis at an exactly representable device tick."""
     if len(targets) != 1 or targets[0].name != AXIS_NAME:
@@ -22,25 +65,47 @@ def target_from_request(targets):
     value = targets[0].value
     if not math.isfinite(value) or not 0 <= value <= 1:
         raise MotionRejected("Target must be finite and within [0,1]; it is never clamped")
-    raw = round(value * 1000)
-    if not math.isclose(value * 1000, raw, rel_tol=0, abs_tol=1e-9):
-        raise MotionRejected("Target must be an exact 0.001 normalized position increment")
+    return _exact_position(value * 1000)
+
+
+def _exact_position(ticks):
+    # Allow floating-point conversion noise without rounding an unreachable target.
+    raw = round(ticks)
+    if not math.isclose(ticks, raw, rel_tol=0, abs_tol=1e-9):
+        raise MotionRejected("Target must match a whole PGI position tick")
     return raw
 
 
-def check_closing(feedback, step_raw):
-    """Require stopped feedback without a detected obstruction before closing."""
-    if type(step_raw) is not int or not 1 <= step_raw <= 20:
-        raise MotionRejected("step_raw must be an integer between 1 and 20")
-    configuration = feedback["configuration"]
-    required = (("initialization", feedback["initialization_raw"], 1),
-                ("IO mode", feedback["io_mode_raw"], 0),
-                ("grip status (stopped, no object detected)", feedback["grip_status_raw"], 1),
-                ("force setpoint percent", configuration["force_setpoint_percent"], 20),
-                ("speed setpoint percent", configuration["speed_setpoint_percent"], 1))
-    for name, actual, expected in required:
+def target_from_width(width_m, settings=DEFAULTS):
+    low, high = settings.min_opening_width_m, settings.max_opening_width_m
+    if type(width_m) not in (int, float) or not low <= width_m <= high:
+        raise MotionRejected(f"PGI opening width must be within {low} to {high} m")
+    return _exact_position((width_m - low) / (high - low) * 1000)
+
+
+def opening_width_m(position_raw, settings=DEFAULTS):
+    if type(position_raw) is not int or not 0 <= position_raw <= 1000:
+        raise MotionRejected("PGI position must be an integer within 0 to 1000")
+    low, high = settings.min_opening_width_m, settings.max_opening_width_m
+    return high if position_raw == 1000 else low + position_raw / 1000 * (high - low)
+
+
+def _check_ready(feedback, settings):
+    for name, expected in (("initialization_raw", 1), ("io_mode_raw", 0)):
+        actual = feedback[name]
         if type(actual) is not int or actual != expected:
             raise MotionRejected(f"{name} must be {expected}; observed {actual!r}")
+    settings.check_setpoints(feedback["configuration"])
+
+
+def check_closing(feedback, step_raw, settings=DEFAULTS, *, max_travel_raw=20):
+    """Require empty stopped jaws and a closing distance within the caller's travel limit."""
+    if type(step_raw) is not int or not 1 <= step_raw <= max_travel_raw:
+        raise MotionRejected(f"step_raw must be an integer between 1 and {max_travel_raw}")
+    _check_ready(feedback, settings)
+    if type(feedback["grip_status_raw"]) is not int or feedback["grip_status_raw"] != 1:
+        raise MotionRejected("Closing requires stopped status 1 without contact")
+    configuration = feedback["configuration"]
     current, target = feedback["position_raw"], configuration["target_position_raw"]
     if any(type(value) is not int or not 0 <= value <= 1000 for value in (current, target)):
         raise MotionRejected("Current and configured target position must both be within 0..1000")
@@ -50,27 +115,20 @@ def check_closing(feedback, step_raw):
         raise MotionRejected("This step would move the target below zero; no clamping is performed")
 
 
-def check_opening(feedback, requested_raw):
-    """Require a small explicit release step from a stopped, direction-consistent state.
+def check_opening(feedback, requested_raw, settings=DEFAULTS, *, max_travel_raw=20):
+    """Require an explicit opening from a stopped, direction-consistent state.
 
     State 2 can stop before a closing target is reached. That target/actual
     difference is allowed only when the old target is not above actual.
     These checks cannot establish that the box has been supported on a table.
     """
-    settings = feedback["configuration"]
-    required = (("initialization", feedback["initialization_raw"], 1),
-                ("IO mode", feedback["io_mode_raw"], 0),
-                ("force setpoint percent", settings["force_setpoint_percent"], 20),
-                ("speed setpoint percent", settings["speed_setpoint_percent"], 1))
-    for name, value, expected in required:
-        if type(value) is not int or value != expected:
-            raise MotionRejected(f"{name} must be {expected}; observed {value!r}")
-    current, old_target = feedback["position_raw"], settings["target_position_raw"]
+    _check_ready(feedback, settings)
+    current, old_target = feedback["position_raw"], feedback["configuration"]["target_position_raw"]
     if any(type(value) is not int or not 0 <= value <= 1000
            for value in (current, old_target, requested_raw)):
         raise MotionRejected("Actual, previous target and requested position must be within 0..1000")
-    if not 1 <= requested_raw - current <= 20:
-        raise MotionRejected("Opening must increase actual position by 1..20 raw units")
+    if not 1 <= requested_raw - current <= max_travel_raw:
+        raise MotionRejected(f"Opening must increase actual position by 1..{max_travel_raw} raw units")
     status = feedback["grip_status_raw"]
     if type(status) is not int or status not in (1, 2):
         raise MotionRejected("Opening requires stopped status 1 or 2; moving, dropped or unknown is rejected")
