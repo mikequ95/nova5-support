@@ -53,12 +53,17 @@ def read_exact(port, size: int, deadline: float) -> bytes:
     return bytes(data)
 
 
+def _frame_gap(port):
+    # Keep at least 3.5 character times between RTU frames on slower lines.
+    # Legacy read-only port wrappers omit the rate. Allow the slowest supported line.
+    return max(0.002, 3.5 * 11 / getattr(port, "baudrate", 9600))
+
+
 def read_register(port, slave_id: int, register: int, timeout: float) -> int:
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
     request = read_request(slave_id, register)
-    # Keep consecutive RTU requests separate at 115200 baud.
-    time.sleep(0.002)
+    time.sleep(_frame_gap(port))
     port.reset_input_buffer()
     if port.write(request) != len(request):
         raise ModbusError("incomplete FC03 request transmission")
@@ -97,7 +102,7 @@ def write_position_once(port, slave_id, target_raw, response_timeout):
         raise ValueError("Invalid target_raw")
     body = bytes((slave_id, 6)) + b"\x01\x03" + target_raw.to_bytes(2, "big")
     request = body + crc16(body).to_bytes(2, "little")
-    time.sleep(0.002)
+    time.sleep(_frame_gap(port))
     port.reset_input_buffer()
     port.write_timeout = response_timeout
     deadline = time.monotonic() + response_timeout
@@ -128,9 +133,10 @@ def write_position_once(port, slave_id, target_raw, response_timeout):
 def read_before_deadline(port, slave_id, register, response_timeout, deadline):
     """Bound request transmission and response by the remaining overall budget."""
     remaining = deadline - time.monotonic()
-    if remaining <= 0.004:
+    gap = _frame_gap(port)
+    if remaining <= gap + 0.002:
         raise TimeoutError("Post-command observation deadline expired")
-    timeout = min(response_timeout, (remaining - 0.002) / 2)
+    timeout = min(response_timeout, (remaining - gap) / 2)
     port.write_timeout = timeout
     value = read_register(port, slave_id, register, timeout)
     if time.monotonic() > deadline:

@@ -13,15 +13,16 @@ import argparse
 import json
 from pathlib import Path
 
-from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.units import mm
-from reportlab.pdfgen import canvas
-
 
 def make_board(output: Path, columns: int = 9, rows: int = 6,
                square_mm: float = 25.0) -> Path:
     if columns < 2 or rows < 2 or square_mm <= 0:
         raise ValueError("Inner-corner counts must be >= 2 and square size > 0.")
+
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib.units import mm
+    from reportlab.pdfgen import canvas
+
     width, height = landscape(A4)
     board_width = (columns + 1) * square_mm * mm
     board_height = (rows + 1) * square_mm * mm
@@ -90,7 +91,13 @@ def main() -> None:
     parser.add_argument("--rows", type=int, default=6, help="Number of internal corners down")
     parser.add_argument("--square-mm", type=float, default=25.0)
     args = parser.parse_args()
-    print(make_board(args.output, args.columns, args.rows, args.square_mm))
+    try:
+        print(make_board(args.output, args.columns, args.rows, args.square_mm))
+    except ModuleNotFoundError as exc:
+        if exc.name != "reportlab":
+            raise
+        parser.error("Missing reportlab. Install nova5-support[report] "
+                     "with pip install '.[report]' from the source directory.")
 
 
 if __name__ == "__main__":

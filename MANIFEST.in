@@ -1,2 +1,0 @@
-include config.example.json
-recursive-include tests *.py

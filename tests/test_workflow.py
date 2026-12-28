@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: MulanPSL-2.0
-import copy
 import json
+import os
 from pathlib import Path
+import stat
+import subprocess
+import sys
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -11,6 +15,42 @@ from handeye.geometry import pose_to_transform
 from handeye.test_motion import require_test_motion
 from handeye.workflow import (digest, load_handeye, load_plane, plan_click, read_json,
                               require_motion, save_json, setup_signature)
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o002], ids=["0022", "0002"])
+def test_save_json_keeps_calibration_private(tmp_path, mask):
+    path = tmp_path / "calibrations" / "plane.json"
+    previous = os.umask(mask)
+    try:
+        save_json(path, {"offset_mm": 1})
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        path.chmod(0o664)
+        save_json(path, {"offset_mm": 2})
+    finally:
+        os.umask(previous)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert read_json(path) == {"offset_mm": 2}
+
+
+def test_failed_save_preserves_previous_calibration(tmp_path):
+    path = tmp_path / "plane.json"
+    save_json(path, {"offset_mm": 1})
+    before = digest(path)
+    with pytest.raises(ValueError):
+        save_json(path, {"offset_mm": float("nan")})
+    assert digest(path) == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_save_json_leaves_other_writers_files_alone(tmp_path):
+    path = tmp_path / "plane.json"
+    other = tmp_path / "other.json"
+    other.write_text("unchanged")
+    (tmp_path / "plane.json.tmp").symlink_to(other)
+    save_json(path, {"offset_mm": 3})
+    assert other.read_text() == "unchanged"
+    assert not path.is_symlink()
+    assert read_json(path) == {"offset_mm": 3}
 
 
 @pytest.fixture
@@ -35,7 +75,10 @@ def setup(tmp_path):
     plane = {"normal": [0, 0, 1], "offset_mm": 0, "quality": {"reprojection_rms_px": .2},
              "handeye_sha256": digest(tmp_path / config["files"]["handeye"])}
     save_json(tmp_path / config["files"]["plane"], plane)
-    save_json(tmp_path / "calibrations/validation.json", {"setup_sha256": setup_signature(config)})
+    save_json(tmp_path / "calibrations/validation.json", {
+        "setup_sha256": setup_signature(config), "points": 3, "operator_note": "simulated",
+        "workspace_min_mm": [-1000] * 3, "workspace_max_mm": [1000] * 3,
+        "max_error_mm": .2, "tolerance_mm": .5, "created_at": "2026-01-01T00:00:00+00:00"})
     return config, intrinsic, handeye, plane
 
 
@@ -70,10 +113,9 @@ def test_workspace_and_step_and_orientation_rejected(setup):
     with pytest.raises(ValueError, match="distance"):
         require_motion(config, current, result)
     config["motion"]["max_step_mm"] = 1000
-    config["motion"]["workspace_max_mm"][2] = 250
+    outside = pose_to_transform([0, 0, 1001, 180, 0, 0])
     with pytest.raises(ValueError, match="outside"):
-        require_motion(config, current, result)
-    config["motion"]["workspace_max_mm"][2] = 1000
+        require_motion(config, outside, result)
     changed = pose_to_transform([0, 0, 500, 180, 0, 10])
     with pytest.raises(ValueError, match="orientation"):
         require_motion(config, changed, result)
@@ -111,6 +153,124 @@ def test_unknown_tcp_and_below_surface_rejected(setup):
     config["tcp"]["flange_to_tcp_mm_deg"] = None
     with pytest.raises(ValueError, match="unknown"):
         plan_click([800, 360], 100, current, config, intrinsic, handeye, plane)
+
+
+def test_validation_covers_separate_tcp_bounds(setup):
+    from handeye.workflow import check_validation
+    config, *_ = setup
+    path = Path(config["_path"])
+    config["motion"].update(tcp_workspace_min_mm=[-200] * 3, tcp_workspace_max_mm=[500] * 3)
+    save_json(path, {k: v for k, v in config.items() if not k.startswith("_")})
+    main(["--config", str(path), "record-validation", "--max-error-mm", ".5",
+          "--tolerance-mm", ".5", "--points", "3", "--note", "simulated offline points"])
+    report = read_json(path.parent / "calibrations/validation.json")
+    signature = setup_signature(config)
+    check_validation(report, signature, config)
+    config["motion"]["tcp_workspace_max_mm"][0] += 1
+    with pytest.raises(ValueError, match="workspace"):
+        check_validation(report, signature, config)
+    del config["motion"]["tcp_workspace_min_mm"], config["motion"]["tcp_workspace_max_mm"]
+    with pytest.raises(ValueError, match="workspace"):
+        check_validation(report, signature, config)
+
+
+def test_record_validation_binds_workspace_without_changing_calibration(setup):
+    config, *_ = setup
+    path = Path(config["_path"])
+    save_json(path, {k: v for k, v in config.items() if not k.startswith("_")})
+    signature = setup_signature(config)
+    main(["--config", str(path), "record-validation", "--max-error-mm", ".5",
+          "--tolerance-mm", ".5", "--points", "3", "--note", "simulated offline points"])
+    report = read_json(path.parent / "calibrations/validation.json")
+    assert report["setup_sha256"] == signature == setup_signature(config)
+    for key in ("workspace_min_mm", "workspace_max_mm"):
+        assert report[key] == config["motion"][key]
+    config["motion"]["workspace_max_mm"][0] -= 1
+    with pytest.raises(ValueError, match="configured workspace"):
+        require_motion(config, np.eye(4), {})
+
+
+@pytest.mark.parametrize("problem", ["missing bounds", "writable config", "writable calibration"])
+def test_cannot_record_unusable_validation(setup, problem):
+    config, *_ = setup
+    path = Path(config["_path"])
+    report = path.parent / "calibrations/validation.json"
+    report.unlink()
+    config["validation"]["independent_validation_passed"] = False
+    if problem == "missing bounds":
+        config["motion"].update(workspace_min_mm=None, workspace_max_mm=None)
+    save_json(path, {k: v for k, v in config.items() if not k.startswith("_")})
+    if problem == "writable config":
+        path.chmod(0o666)
+    if problem == "writable calibration":
+        (path.parent / config["files"]["handeye"]).chmod(0o666)
+    with pytest.raises(SystemExit) as exc:
+        main(["--config", str(path), "record-validation", "--max-error-mm", ".3",
+              "--tolerance-mm", ".5", "--points", "3", "--note", "simulated"])
+    assert exc.value.code == 2 and not report.exists()
+    assert not read_json(path)["validation"]["independent_validation_passed"]
+
+
+def test_record_validation_rejects_fifo_before_reading(tmp_path):
+    path = tmp_path / "config.json"
+    os.mkfifo(path)
+    result = subprocess.run([sys.executable, "-m", "handeye.cli", "--config", str(path),
+                             "record-validation", "--max-error-mm", ".3", "--tolerance-mm", ".5",
+                             "--points", "3", "--note", "simulated"], timeout=10,
+                            capture_output=True, text=True)
+    assert result.returncode == 2 and "trusted" in result.stderr
+
+
+@pytest.mark.parametrize("change", ["configuration", "pose", "none"])
+def test_click_rechecks_start_and_configuration_after_confirmation(setup, change, monkeypatch):
+    from handeye import cli
+
+    config, *_ = setup
+    path = Path(config["_path"])
+    save_json(path, {k: v for k, v in config.items() if not k.startswith("_")})
+    pose = [0, 0, 500, 180, 0, 0]
+    camera, robot, ui = MagicMock(), MagicMock(), MagicMock()
+    camera.__enter__.return_value.identity = None
+    robot.__enter__.return_value = robot
+    robot.read_flange_pose.return_value = pose
+    robot.status.return_value = {"ready": True}
+    monkeypatch.setattr(cli, "Camera", lambda config: camera)
+    monkeypatch.setattr(cli, "_robot", lambda config, **kw: robot)
+    monkeypatch.setattr(cli, "cv2", ui)
+    monkeypatch.setattr(cli, "_stationary_snapshot", lambda *_: (
+        np.zeros((720, 1280, 3), np.uint8), {"T_base_flange": pose_to_transform(pose).tolist()}))
+
+    def confirmed(**kwargs):
+        if change == "configuration":
+            save_json(path, dict(read_json(path), revision=2))
+        return pose_to_transform([1, *pose[1:]] if change == "pose" else pose)
+
+    def press_key(delay):
+        if ui.waitKey.call_count == 1:
+            ui.setMouseCallback.call_args.args[1](ui.EVENT_LBUTTONDOWN, 800, 360, None, None)
+            return 0
+        return ord("m") if ui.waitKey.call_count == 2 else 27
+
+    robot.wait_enabled_still.side_effect = confirmed
+    ui.getWindowProperty.return_value = 1
+    ui.waitKey.side_effect = press_key
+    main(["--config", str(path), "click", "--z-mm", "100", "--execute"])
+    robot.wait_enabled_still.assert_called_once()
+    if change == "none":
+        robot.move_flange.assert_called_once()
+        assert robot.move_flange.call_args.kwargs["expected_start"] == pytest.approx(pose)
+    else:
+        robot.move_flange.assert_not_called()
+
+
+def test_click_rejects_report_without_bounds(setup):
+    config, *_ = setup
+    path = Path(config["_root"]) / "calibrations/validation.json"
+    report = read_json(path)
+    del report["workspace_min_mm"]
+    save_json(path, report)
+    with pytest.raises(ValueError, match="configured workspace"):
+        require_motion(config, np.eye(4), {})
 
 
 def test_validation_bound_to_tcp_and_calibration(setup):

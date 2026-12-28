@@ -3,6 +3,7 @@ import copy
 import unittest
 
 from handeye.geometry import pose_to_transform, target_flange
+from handeye.workflow import check_motion_endpoints
 from handeye import grasp
 
 
@@ -23,6 +24,17 @@ class MotionBoundsTest(unittest.TestCase):
             with self.subTest(pose=pose):
                 grasp.require_grasp_motion(self.config, current=pose_to_transform(pose))
 
+    def test_lower_speed_keeps_endpoint_checks(self):
+        self.config["motion"]["speed_mm_s"] = 20
+        pose = pose_to_transform([600, -20, 260, 180, 0, 0])
+        check_motion_endpoints(self.config, target=pose)
+        grasp.require_grasp_motion(self.config, target=pose)
+        with self.assertRaisesRegex(ValueError, "TCP Z"):
+            check_motion_endpoints(self.config, target=pose_to_transform([600, -20, 80, 180, 0, 0]))
+        self.config["motion"]["enabled"] = False
+        with self.assertRaisesRegex(ValueError, "motion.enabled"):
+            check_motion_endpoints(self.config, target=pose)
+
     def test_start_and_target_check_flange_and_rotated_tcp(self):
         cases = [([219.9, -20, 260, 180, 0, 0], "flange X"),
                  ([600, .1, 260, 180, 0, 0], "flange Y"),
@@ -34,6 +46,23 @@ class MotionBoundsTest(unittest.TestCase):
                 with self.subTest(label=label, pose=pose):
                     with self.assertRaisesRegex(ValueError, f"{label} {point}.*outside workspace"):
                         grasp.require_grasp_motion(self.config, **{label: pose_to_transform(pose)})
+
+    def test_separate_boxes_do_not_replace_flange_checks(self):
+        motion = self.config["motion"]
+        motion.update(workspace_min_mm=[220, -120, 90], tcp_workspace_min_mm=[290, -110, -90],
+                      tcp_workspace_max_mm=[630, 0, 460])
+        pose = pose_to_transform([595, -35, 100, 180, 0, 0])
+        check_motion_endpoints(self.config, current=pose)
+        for label, point in (("current", [595, -115, 100]), ("target", [595, -35, 89])):
+            with self.assertRaisesRegex(ValueError, label + (" TCP Y" if label == "current" else " flange Z")):
+                check_motion_endpoints(self.config, **{label: pose_to_transform([*point, 180, 0, 0])})
+        for invalid in ([True, 0, 620], [220, 0, 620], [630, 0, float("inf")], None):
+            motion["tcp_workspace_max_mm"] = invalid
+            with self.assertRaises(ValueError):
+                check_motion_endpoints(self.config, target=pose)
+        del motion["tcp_workspace_max_mm"]
+        with self.assertRaises(ValueError):
+            check_motion_endpoints(self.config, target=pose)
 
     def test_missing_or_invalid_bounds_are_rejected(self):
         for low, high in ((None, [630, 0, 620]), ([220, -90], [630, 0, 620]),
@@ -47,7 +76,7 @@ class MotionBoundsTest(unittest.TestCase):
                     grasp.require_grasp_motion(config)
 
     def test_permission_and_speed_must_be_explicit(self):
-        for enabled, speed in ((False, 50), (1, 50), (True, 5),
+        for enabled, speed in ((False, 50), (1, 50), (True, 0), (True, 51), (True, 1.5), (True, True),
                                (True, "50"), (True, float("nan"))):
             with self.subTest(enabled=enabled, speed=speed):
                 config = copy.deepcopy(self.config)
@@ -60,6 +89,14 @@ class MotionBoundsTest(unittest.TestCase):
         return tuple(target_flange(pose_to_transform(
             [595, -37, height - 109, rx, ry, rz]), tcp)
             for height in (start_height, end_height))
+
+    def test_vertical_motion_uses_the_measured_tool_axis(self):
+        self.config["tcp"]["flange_to_tcp_mm_deg"] = [0, 0, 173, 1, 0, 0]
+        start, end = self.stage_poses(75, 30)
+        plane = {"normal": [0, 0, 1], "offset_mm": 109}
+        grasp.require_stage(self.config, plane, "Grasp descent", start, end)
+        with self.assertRaisesRegex(ValueError, "downward"):
+            grasp.require_stage(self.config, plane, "Grasp descent", *self.stage_poses(75, 30, rx=181))
 
     def test_recorded_tilt_allows_vertical_grasp_stages(self):
         stages = {"Pregrasp descent": (200, 75), "Grasp descent": (75, 30),

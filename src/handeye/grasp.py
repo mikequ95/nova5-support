@@ -4,38 +4,22 @@ import numpy as np
 
 from .geometry import validate_transform
 from .test_motion import table_z
-from .workflow import pose_distance, tcp_transform, workspace_bounds
+from .workflow import check_motion_endpoints, motion_speed_mm_s, pose_distance, tcp_transform
 
 DOWNWARD_TOLERANCE_DEG = 0.1
 
 
-def _is_downward(flange):
+def _is_downward(tool):
     """Allow small feedback tilt from base -Z, independently of wrist yaw."""
-    axis = flange[:3, 2]
+    axis = tool[:3, 2]
     tilt_deg = np.degrees(np.arctan2(np.linalg.norm(axis[:2]), -axis[2]))
     return tilt_deg <= DOWNWARD_TOLERANCE_DEG
 
 
 def require_grasp_motion(config, **flanges):
-    """Require explicit permission, 50 mm/s and finite flange/TCP endpoints."""
-    motion = config["motion"]
-    if motion.get("enabled") is not True:
-        raise ValueError("Set motion.enabled=true after verifying the installation")
-    speed = motion.get("speed_mm_s")
-    if type(speed) not in (int, float) or speed != 50:
-        raise ValueError("This grasp requires motion.speed_mm_s=50")
-    low, high = workspace_bounds(config)
-    tcp = tcp_transform(config)
-    for label, transform in flanges.items():
-        flange = validate_transform(transform)
-        for point_name, point in (("flange", flange[:3, 3]),
-                                  ("TCP", (flange @ tcp)[:3, 3])):
-            outside = np.flatnonzero((point < low) | (point > high))
-            if outside.size:
-                axis = int(outside[0])
-                raise ValueError(
-                    f"{label} {point_name} {'XYZ'[axis]}={point[axis]:.3f} mm "
-                    f"outside workspace [{low[axis]:.3f}, {high[axis]:.3f}] mm")
+    """Use the arm's configured speed range and endpoint checks."""
+    motion_speed_mm_s(config["motion"].get("speed_mm_s"))
+    check_motion_endpoints(config, **flanges)
 
 
 def require_stage(config, plane, purpose, expected_flange, target_flange):
@@ -62,7 +46,7 @@ def require_stage(config, plane, purpose, expected_flange, target_flange):
     if alignment:
         if np.linalg.norm(start_tcp[:3, 3] - target_tcp[:3, 3]) > .2:
             raise ValueError("Alignment must preserve TCP position")
-        if purpose == "Grasp alignment" and not _is_downward(target):
+        if purpose == "Grasp alignment" and not _is_downward(target_tcp):
             raise ValueError("Grasp alignment must end vertically downward")
     bounds = {
         "Pregrasp descent": (199, 70, 80), "Grasp descent": (70, 25, 35),
@@ -71,7 +55,7 @@ def require_stage(config, plane, purpose, expected_flange, target_flange):
     }
     if purpose in bounds:
         if (np.linalg.norm(start_tcp[:2, 3] - target_tcp[:2, 3]) > .2
-                or not _is_downward(target)):
+                or not _is_downward(target_tcp)):
             raise ValueError("Grasp moves must be vertical with the gripper downward")
         start_height = start_tcp[2, 3] - table_z(plane, *start_tcp[:2, 3])
         end_height = target_tcp[2, 3] - table_z(plane, *target_tcp[:2, 3])
@@ -84,4 +68,4 @@ def require_stage(config, plane, purpose, expected_flange, target_flange):
         if purpose == "Place object" and end_height >= start_height:
             raise ValueError("Place must move downward")
     elif any(t[2, 3] - table_z(plane, *t[:2, 3]) < 199 for t in (start_tcp, target_tcp)):
-        raise ValueError("Observation motion requires at least 200 mm table clearance")
+        raise ValueError("Start or target TCP clearance is below 199 mm")

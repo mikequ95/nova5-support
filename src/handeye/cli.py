@@ -2,9 +2,7 @@
 """Small command-line workflow. Camera UI uses unscaled, frozen RGB frames."""
 from __future__ import annotations
 
-import argparse
 from contextlib import ExitStack
-from datetime import datetime, timezone
 import importlib.util
 import json
 from pathlib import Path
@@ -12,21 +10,25 @@ import queue
 import threading
 import time
 
+from .commands import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
 import cv2
 import numpy as np
 
 from .calibration import calibrate_intrinsics, detect_corners, solve_board_pose, solve_handeye
 from .camera import Camera
-from .capture import CaptureStability
+from .capture import _utc
+# Keep the deprecated imports for standalone camera, skill and field tools.
+from .capture import require_capture_idle as _require_capture_idle
+from .capture import stationary_snapshot as _stationary_snapshot
 from .geometry import pose_to_transform, target_flange, transform_to_pose
-from .workflow import (board_spec, check_camera_identity, digest, load_config,
-                       load_handeye, load_intrinsics, load_plane, plan_click,
+from .workflow import (board_spec, check_camera_identity, check_validation, digest, load_config,
+                       load_handeye, load_intrinsics, load_plane, load_setup, plan_click,
                        pose_distance, read_json, require_board, require_motion,
-                       resolve, save_json, setup_signature, tcp_transform)
-
-
-def _utc():
-    return datetime.now(timezone.utc).isoformat()
+                       resolve, save_json, tcp_transform, trusted_json, workspace_record)
 
 
 def _print(value):
@@ -35,6 +37,8 @@ def _print(value):
 
 def _robot(config, *, feedback_only=True):
     from .robot import DobotRobot
+    if not feedback_only and config["robot"].get("pose_stability"):
+        return DobotRobot(config["robot"], tcp_offset=tcp_transform(config))
     return DobotRobot(config["robot"], feedback_only=feedback_only)
 
 
@@ -43,79 +47,6 @@ def _save_image(path, frame):
     path.parent.mkdir(parents=True, exist_ok=True)
     if not cv2.imwrite(str(path), frame):
         raise RuntimeError(f"Cannot save {path}")
-
-
-def _require_capture_idle(state):
-    if state.get("capture_idle") is True:
-        return state
-    details = state.get("stationarity_details", {})
-    mode = state.get("mode")
-    if mode == 6 or details.get("drag_status"):
-        reason = "Drag mode is active; exit drag mode and remain still for at least 1 second before pressing S"
-    elif details.get("jog_status") or mode == 8:
-        reason = "Jog or single motion is active; release the jog button and wait until motion finishes before capture"
-    elif details.get("pause_cmd_flag") or mode == 10:
-        reason = "Paused state is active; finish the current task in the official software and return to idle before capture"
-    elif state.get("error"):
-        reason = "Controller reports an alarm or collision; inspect it in the official software first"
-    elif details.get("running_status") or details.get("run_queued_cmd") or mode == 7:
-        reason = "A program or motion queue is running; wait for completion and rest before capture"
-    else:
-        reason = "Capture idle conditions are not met; ensure the arm is idle and stationary for at least 1 second"
-    diagnostic = {"mode": mode, **details}
-    raise ValueError(f"{reason}. State: {json.dumps(diagnostic, ensure_ascii=False)}")
-
-
-def _stationary_snapshot(camera, robot, *, deadline=None):
-    """Check actual pose stability throughout drained RGB acquisition.
-
-    These are host timestamps, not synchronized hardware timestamps. No moving
-    arm sampling is accepted. Operator must hold still throughout acquisition.
-    """
-    if camera.backend != "orbbec":
-        raise ValueError("Robot-paired capture currently requires Orbbec backend; OpenCV is for intrinsics only")
-    def check_deadline():
-        if deadline is not None and time.monotonic() >= deadline:
-            raise TimeoutError("Stationary RGB capture exceeded its deadline")
-
-    check_deadline()
-    first = robot.capture_feedback()[0]
-    check_deadline()
-    stability = CaptureStability(first, _require_capture_idle)
-    stability.check_fresh(time.monotonic())
-    started = time.time()
-    # Official Orbbec pipeline may queue ten frames. Read beyond the queue and
-    # spend at least one second acquiring while the robot remains stationary.
-    count = 0
-    until = time.monotonic() + stability.min_duration_s
-    while count < 15 or time.monotonic() < until:
-        check_deadline()
-        frame, stamp = camera.read()
-        check_deadline()
-        frame_received_at = time.monotonic()
-        count += 1
-        stability.add(robot.capture_feedback(after_sequence=stability.last["sequence"]))
-        check_deadline()
-        stability.check_fresh(time.monotonic())
-    # Include a feedback packet received after the final RGB frame, even if the
-    # most recent callback was just before that frame. Never reuse a frozen pose.
-    feedback_deadline = frame_received_at + stability.max_gap_s
-    while not stability.covers(frame_received_at):
-        check_deadline()
-        if time.monotonic() >= feedback_deadline:
-            raise ValueError("Feedback did not cover the complete capture interval; check the connection and remain still before retrying")
-        time.sleep(0.005)
-        stability.add(robot.capture_feedback(after_sequence=stability.last["sequence"]))
-        check_deadline()
-        stability.check_fresh(time.monotonic())
-    after = stability.last_transform
-    moved, rotated = pose_distance(stability.anchor, after)
-    return frame, {"T_base_flange": after.tolist(), "captured_at": _utc(),
-                   "host_frame_received_at": stamp, "capture_started_at": started,
-                   "camera_timestamp_diagnostics": dict(camera.last_frame_metadata),
-                   "robot_pose_source": "feedback",
-                   "capture_stability": stability.report(),
-                   "capture_pose_difference_mm": moved, "capture_pose_difference_deg": rotated}
 
 
 def _same_size(frame, intrinsics):
@@ -246,9 +177,14 @@ def plane_capture(args, config):
     _print({"saved": str(output), "normal": result["normal"], "offset_mm": result["offset_mm"]})
 
 
-def click(args, config):
+def click(args, config=None):
+    if args.execute:
+        config, intrinsic, handeye, plane, identity = load_setup(args.config)
+    else:
+        if config is None:
+            config = load_config(args.config)
+        intrinsic, handeye, plane = load_intrinsics(config), load_handeye(config), load_plane(config)
     require_board(config)
-    intrinsic, handeye, plane = load_intrinsics(config), load_handeye(config), load_plane(config)
     T_flange_tcp = tcp_transform(config)
     results = queue.Queue()
     cancel = threading.Event()
@@ -261,8 +197,6 @@ def click(args, config):
     frame = None
     test_mode = getattr(args, "test_motion", False)
     anchor = None
-    session_signature = None
-    session_config_digest = None
     needs_refresh = True
     title = "Click RGB | R fresh snapshot | M execute | ESC stop/quit"
 
@@ -271,26 +205,34 @@ def click(args, config):
         if event == cv2.EVENT_LBUTTONDOWN and worker is None and not needs_refresh:
             pending_pixel = (x, y)
 
+    def check_session():
+        if load_setup(args.config)[-1] != identity:
+            raise ValueError("Calibration/configuration changed. Restart the click session")
+        if time.monotonic() - snapshot_monotonic > config["motion"]["max_snapshot_age_s"]:
+            raise ValueError("Snapshot expired before motion submission; press R")
+
     def move(robot, target):
         try:
-            if time.monotonic() - snapshot_monotonic > config["motion"]["max_snapshot_age_s"]:
-                raise ValueError("Snapshot expired before motion submission; press R")
+            current = robot.wait_enabled_still(cancel_event=cancel)
+            start = np.asarray(snapshot["T_base_flange"])
+            distance, angle = pose_distance(current, start)
+            if distance > .2 or angle > .1:
+                raise ValueError("Arm moved while confirming; press R")
             if test_mode:
                 from .test_motion import require_test_motion, SPEED_MM_S, TIMEOUT_S
-                current = robot.wait_enabled_still(cancel_event=cancel)
-                distance, angle = pose_distance(current, np.asarray(snapshot["T_base_flange"]))
-                if distance > .2 or angle > .1:
-                    raise ValueError("Arm moved while confirming; press R")
                 require_test_motion(config, current, target, anchor, plane, execute=args.execute)
-                if (setup_signature(config) != session_signature
-                        or digest(config["_path"]) != session_config_digest):
-                    raise ValueError("Calibration/configuration changed; restart the test")
-                robot.verify_feedback_pose()
                 travel_mm, _ = pose_distance(current, np.asarray(target["T_base_flange"]))
-                timeout_s = max(TIMEOUT_S, 2 * travel_mm / SPEED_MM_S + 10)
-                robot.move_flange(target["flange_pose_mm_deg"], SPEED_MM_S,
-                                  timeout_s=timeout_s, cancel_event=cancel, pose_stability=True,
-                                  expected_start=transform_to_pose(np.asarray(snapshot["T_base_flange"])))
+                speed = SPEED_MM_S
+                timeout_s = max(TIMEOUT_S, 2 * travel_mm / speed + 10)
+            else:
+                require_motion(config, current, target, signature=identity[1])
+                speed = config["motion"]["speed_mm_s"]
+                timeout_s = config["motion"]["timeout_s"]
+            robot.verify_feedback_pose()
+            check_session()
+            robot.move_flange(target["flange_pose_mm_deg"], speed, timeout_s=timeout_s,
+                              cancel_event=cancel, pose_stability=True, expected_start=transform_to_pose(start))
+            if test_mode:
                 from .test_motion import table_z
                 actual_tcp = pose_to_transform(robot.read_flange_pose()) @ T_flange_tcp
                 achieved = {"controller_tcp_mm_deg": transform_to_pose(actual_tcp),
@@ -300,21 +242,14 @@ def click(args, config):
                 _print(achieved)
                 save_json(resolve(config, f"logs/test-result-{time.time_ns()}.json"),
                           {"created_at": _utc(), "target": target, **achieved})
-            else:
-                robot.move_flange(target["flange_pose_mm_deg"], config["motion"]["speed_mm_s"],
-                                  timeout_s=config["motion"]["timeout_s"], cancel_event=cancel)
             results.put((True, "Motion complete. Press R for a new snapshot."))
         except Exception as exc:
             results.put((False, f"Motion stopped/failed: {exc}"))
 
     with Camera(config["camera"]) as camera, _robot(config, feedback_only=not args.execute) as robot:
         check_camera_identity(camera, intrinsic)
-        if test_mode:
-            session_signature = setup_signature(config)
-            session_config_digest = digest(config["_path"])
-            if args.execute:
-                # Read-only command/feedback cross-check; no enable or mode switch.
-                robot.verify_feedback_pose()
+        if test_mode and args.execute:
+            robot.verify_feedback_pose()
         cv2.namedWindow(title, cv2.WINDOW_AUTOSIZE)
         cv2.setMouseCallback(title, select)
         message = "PREVIEW ONLY" if not args.execute else "Execution requested; M checks all motion gates"
@@ -397,19 +332,17 @@ def click(args, config):
                         if test_mode:
                             from .test_motion import require_test_motion
                             require_test_motion(config, current, plan, anchor, plane, execute=args.execute)
-                            if (setup_signature(config) != session_signature
-                                    or digest(config["_path"]) != session_config_digest):
-                                raise ValueError("Calibration/configuration changed; restart the test")
                         else:
-                            require_motion(config, current, plan)
+                            require_motion(config, current, plan, signature=identity[1])
                             if not robot.status()["ready"]:
                                 raise ValueError("Robot must already be enabled, stationary and error-free")
+                        check_session()
                         log = {"created_at": _utc(), "target": plan, "snapshot": snapshot,
                                "test_motion": test_mode, "session_anchor": anchor.tolist(),
-                               "configuration_sha256": digest(config["_path"]),
-                               "intrinsics_sha256": digest(resolve(config, config["files"]["intrinsics"])),
-                               "handeye_sha256": digest(resolve(config, config["files"]["handeye"])),
-                               "plane_sha256": digest(resolve(config, config["files"]["plane"]))}
+                               "configuration_sha256": identity[0]}
+                        for name in ("intrinsics", "handeye", "plane"):
+                            path = Path(config["_root"]) / config["files"][name]
+                            log[name + "_sha256"] = trusted_json(path)[1]
                         save_json(resolve(config, f"logs/target-{time.time_ns()}.json"), log)
                         cancel.clear()
                         worker = threading.Thread(target=move, args=(robot, plan), daemon=False)
@@ -426,42 +359,30 @@ def click(args, config):
             cv2.destroyAllWindows()
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="RGB checkerboard hand-eye calibration and software TCP compensation; lengths in mm and angles in deg")
-    parser.add_argument("--config", default="config.json")
-    sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("doctor", help="Check dependencies and incomplete parameters offline; do not connect to devices")
-    cmd = sub.add_parser("robot-status", help="Read state, zero tool coordinates and actual pose from real-time feedback")
-    cmd.add_argument("--dashboard", action="store_true",
-                     help="Also inspect the command interface (requires TCP/IP control mode); do not change settings or move")
-    for name, default in (("capture-intrinsics", "sessions/intrinsics"), ("calibrate-intrinsics", "sessions/intrinsics"),
-                          ("capture-handeye", "sessions/handeye"), ("calibrate-handeye", "sessions/handeye")):
-        cmd = sub.add_parser(name)
-        cmd.add_argument("--session", default=default, help="Sample directory relative to the configuration file")
-    cmd = sub.add_parser("capture-plane", help="Capture the work plane using the board-to-surface normal offset")
-    cmd.add_argument("--surface-offset-mm", type=float, required=True,
-                     help="Distance from the clicked surface to the board surface along its normal; zero for the board itself")
-    cmd = sub.add_parser("click", help="Freeze the RGB frame and click; preview targets by default")
-    cmd.add_argument("--z-mm", type=float, required=True, help="Absolute target TCP Z in the robot base frame, in mm")
-    cmd.add_argument("--execute", action="store_true", help="Allow execution with M after configuration and runtime checks")
-    cmd = sub.add_parser("project", help="Calculate pixel-to-TCP/flange targets offline without device connections")
-    cmd.add_argument("--pixel", type=float, nargs=2, required=True)
-    cmd.add_argument("--flange-pose", type=float, nargs=6, required=True)
-    cmd.add_argument("--z-mm", type=float, required=True)
-    cmd = sub.add_parser("tcp-target", help="Calculate the target TCP-to-flange conversion without device connections")
-    cmd.add_argument("--tcp-pose", type=float, nargs=6, required=True)
-    cmd.add_argument("--offset", type=float, nargs=6, required=True,
-                     help="Flange-to-TCP XYZ (mm) and fixed XYZ Euler angles (deg)")
-    cmd = sub.add_parser("record-validation", help="Record completed independent physical validation without commanding motion")
-    cmd.add_argument("--max-error-mm", type=float, required=True)
-    cmd.add_argument("--tolerance-mm", type=float, required=True)
-    cmd.add_argument("--points", type=int, required=True)
-    cmd.add_argument("--note", required=True, help="Measurement method, locations and result notes")
-    args = parser.parse_args(argv)
+def _run(args, parser):
     try:
         if args.command == "tcp-target":
             _print({"flange_pose_mm_deg": transform_to_pose(target_flange(pose_to_transform(args.tcp_pose),
                                                                                       pose_to_transform(args.offset)))})
+            return
+        if args.command == "click":
+            return click(args)
+        if args.command == "record-validation":
+            config, *_, identity = load_setup(args.config)
+            report = {"created_at": _utc(), "setup_sha256": identity[1],
+                      **workspace_record(config),
+                      "max_error_mm": args.max_error_mm, "tolerance_mm": args.tolerance_mm,
+                      "points": args.points, "operator_note": args.note,
+                      "source": "Operator-provided physical measurements; not an automatic accuracy assessment"}
+            check_validation(report, identity[1], config)
+            path = Path(config["_root"]) / "calibrations/validation.json"
+            updated, config_hash = trusted_json(args.config)
+            if config_hash != identity[0] or load_setup(args.config)[-1] != identity:
+                raise ValueError("Configuration changed while recording validation")
+            save_json(path, report)
+            updated["validation"]["independent_validation_passed"] = True
+            save_json(config["_path"], updated)
+            _print({"recorded": str(path), "motion_enabled": updated["motion"]["enabled"]})
             return
         config = load_config(args.config)
         if args.command == "doctor":
@@ -483,31 +404,9 @@ def main(argv=None):
             calibrate(args, config)
         elif args.command == "capture-plane":
             plane_capture(args, config)
-        elif args.command == "click":
-            click(args, config)
         elif args.command == "project":
             require_board(config)
             _print(plan_click(args.pixel, args.z_mm, pose_to_transform(args.flange_pose), config,
                               load_intrinsics(config), load_handeye(config), load_plane(config)))
-        elif args.command == "record-validation":
-            load_intrinsics(config), load_handeye(config), load_plane(config)
-            if (not np.isfinite(args.max_error_mm) or not np.isfinite(args.tolerance_mm)
-                    or args.max_error_mm < 0 or args.tolerance_mm <= 0
-                    or args.max_error_mm > args.tolerance_mm or args.points < 3 or not args.note.strip()):
-                raise ValueError("Need >=3 independently measured points, finite max error within tolerance, and a note")
-            report = {"created_at": _utc(), "setup_sha256": setup_signature(config),
-                      "max_error_mm": args.max_error_mm, "tolerance_mm": args.tolerance_mm,
-                      "points": args.points, "operator_note": args.note,
-                      "source": "Operator-provided physical measurements; not an automatic accuracy assessment"}
-            path = resolve(config, "calibrations/validation.json")
-            save_json(path, report)
-            updated = read_json(config["_path"])
-            updated["validation"]["independent_validation_passed"] = True
-            save_json(config["_path"], updated)
-            _print({"recorded": str(path), "motion_enabled": updated["motion"]["enabled"]})
     except (ValueError, RuntimeError, OSError, KeyError, ImportError) as exc:
         parser.exit(2, f"Error: {exc}\n")
-
-
-if __name__ == "__main__":
-    main()

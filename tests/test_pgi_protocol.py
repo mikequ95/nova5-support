@@ -8,6 +8,8 @@ from pgi_hand import protocol
 
 
 class FakePort:
+    baudrate = 115200
+
     def __init__(self, response=b"", write_result=None, write_error=None):
         self.response = response
         self.written = []
@@ -36,6 +38,18 @@ class ProtocolTests(unittest.TestCase):
         port = FakePort(bytes.fromhex("01030203e8b8fa"))
         self.assertEqual(protocol.read_register(port, 1, 0x0202, 0.1), 1000)
         self.assertEqual(port.written, [bytes.fromhex("0103020200012472")])
+
+    def test_slow_line_gap_applies_to_reads_and_writes(self):
+        port = FakePort(bytes.fromhex("01030203e8b8fa"))
+        port.baudrate = 9600
+        with patch.object(protocol.time, "sleep") as sleep:
+            protocol.read_register(port, 1, 0x0202, 0.1)
+            echo = bytes.fromhex("0106010301f4")
+            port.response = echo + protocol.crc16(echo).to_bytes(2, "little")
+            protocol.write_position_once(port, 1, 500, 0.1)
+        self.assertEqual(sleep.call_count, 2)
+        for call in sleep.call_args_list:
+            self.assertGreaterEqual(call.args[0], 3.5 * 11 / 9600)
 
     def test_bad_fc03_identity_size_crc_and_exception(self):
         cases = (("020302", "slave ID"), ("010304", "one register"),
