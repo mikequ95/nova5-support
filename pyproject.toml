@@ -5,7 +5,7 @@ build-backend = "uv_build"
 
 [project]
 name = "nova5-support"
-version = "0.2.0"
+version = "0.3.0"
 description = "RGB hand-eye calibration and bounded PGI protocol helpers for Nova5"
 readme = "README.md"
 requires-python = ">=3.11"
