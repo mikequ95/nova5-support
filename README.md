@@ -2,9 +2,11 @@
 
 `handeye` calibrates the wrist camera and computes tool poses. `pgi_hand` provides PGI protocol and motion helpers. Supply calibration and device settings for each installation. Stop the deployment before using the calibration CLI to access a device that a primitive owns.
 
-## Upgrading from 0.1.0
+## Upgrading
 
-Version 0.2.0 keeps both Python packages and console commands. A plain install supports `--help`. Select the extras needed for each device or calculation.
+Version 0.3.0 adds [configurable tabletop grasp heights](#tabletop-grasp). Existing calls to `require_stage` use the default heights. Pregrasp and grasp descents now reject targets at or above the starting height.
+
+The Python packages, console commands and optional dependencies are unchanged from 0.2.0. A plain install supports `--help`. Select the extras needed for each device or calculation.
 
 The original Nova5 deployment pins `nova5-support==0.1.0`. Keep that deployment on `v0.1.0` and its documented core revision. For a new arm and gripper application use `.[robot,pgi]`. Use `.[robot,legacy]` to include all former base dependencies. The `legacy` extra does not change the package version.
 
@@ -57,6 +59,12 @@ python -m pip install '.[camera,robot,test]'
 `camera` installs `pyorbbecsdk2==2.1.3` (import `pyorbbecsdk`). Follow the [Orbbec USB permission instructions](https://github.com/orbbec/pyorbbecsdk/tree/v2-main). Select `robot` explicitly in uv to resolve the [pinned Dobot V4 SDK](https://github.com/Dobot-Arm/TCP-IP-Python-V4/tree/55ec1ec82201aaf2e6d54aa47b6272bbaa14c815). Verify controller and firmware compatibility before motion.
 
 This package includes the [MulanPSL-2.0 license](LICENSE). The external Dobot SDK (MIT) and Orbbec Python SDK (Apache-2.0) install separately. The support distributions contain neither SDK. Retain upstream notices when redistributing dependencies.
+
+## Tabletop grasp
+
+Install the `robot` or `calibration` extra. Pass the same `handeye.grasp.GraspHeights` instance to `require_stage(..., heights=plan)` for planning and execution. Heights are TCP clearances in millimetres above the measured table at the target position.
+
+The defaults are 200 mm for observation, 75 mm for pregrasp and 35 mm for grasp and placement. The 30 mm lift puts the TCP at 65 mm. After placement, a 2 mm margin above the observation height gives 202 mm of clearance. The plan checks the height order and stage travel limits when constructed.
 
 ## Motion feedback
 
@@ -118,11 +126,11 @@ Capture appends to an existing session. For a new calibration, choose a fresh `-
 
 Outputs are `calibrations/intrinsics.json`, `handeye.json` and `plane.json`. Keep quality limits unchanged and resolve rejected data before proceeding. Recalibrate when the camera/profile, wrist mount or work plane changes. Coordinates use mm, degrees, User0/Tool0 and software TCP compensation.
 
-`project` and `tcp-target` calculate targets offline. `robot-status` reads feedback. `click` previews targets. Execution requires `--execute`, M confirmation and all motion checks. The template keeps motion disabled and sets `motion.speed_mm_s` to 5. Ordinary click execution accepts integers from 1 to 20 mm/s. The separate Nova5 box skill requires 50 mm/s and a 30 s timeout. Keep the settings for these uses separate.
+`project` and `tcp-target` calculate targets offline. `robot-status` reads feedback. `click` previews targets. Execution requires `--execute`, M confirmation and all motion checks. The template keeps motion disabled and sets `motion.speed_mm_s` to 5. Ordinary click execution accepts integers from 1 to 20 mm/s. The tabletop grasp checks accept integer speeds from 1 to 50 mm/s. The application sets its motion timeout.
 
 For the box task, set the measured workspace bounds and agree on a tolerance before measuring. Check at least three points across the grasp area that were excluded from the calibration fit. Keep the individual results. Use `record-validation` to enter their count, worst error including uncertainty, tolerance and a note identifying the measurements. Repeat after changes to the installation, calibration, TCP or workspace.
 
-`record-validation` checks the supplied summary, writes `calibrations/validation.json` and updates the installation JSON. It does not enable motion. Record results before initializing the cooperating packages or restart them together afterwards. Ordinary click execution and the box task both require a matching report with both workspace bounds. Keep these files owned by the runtime user or root without group or other write access.
+`record-validation` checks the supplied summary, writes `calibrations/validation.json` and updates the installation JSON. It does not enable motion. Record results before initializing the cooperating packages or restart them together afterwards. Ordinary click execution requires a matching report with both workspace bounds. For the Robonix Nova5 box skill, keep the measurements in the site acceptance record. Keep these files owned by the runtime user or root without group or other write access.
 
 ## Verify without hardware
 

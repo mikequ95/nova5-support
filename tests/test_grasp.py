@@ -98,6 +98,27 @@ class MotionBoundsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "downward"):
             grasp.require_stage(self.config, plane, "Grasp descent", *self.stage_poses(75, 30, rx=181))
 
+    def test_custom_plan_preserves_stage_bounds(self):
+        plane = {"normal": [0, 0, 1], "offset_mm": 109}
+        heights = grasp.GraspHeights(observation_height_mm=215, pregrasp_height_mm=90,
+                                    grasp_height_mm=44, lift_distance_mm=40, retreat_margin_mm=4)
+        for stage, start, end in (("Pregrasp descent", 215, 90), ("Grasp descent", 90, 44),
+                                  ("Lift object", 44, 84), ("Place object", 84, 44),
+                                  ("Postplace retreat", 44, 90), ("Grasp clearance retreat", 90, 219),
+                                  ("Grasp clearance retreat", 90, 215)):
+            with self.subTest(stage=stage):
+                grasp.require_stage(self.config, plane, stage, *self.stage_poses(start, end), heights=heights)
+        with self.assertRaisesRegex(ValueError, "clearance bounds"):
+            grasp.require_stage(self.config, plane, "Grasp descent", *self.stage_poses(90, 46), heights=heights)
+
+    def test_invalid_plans_fail_before_motion(self):
+        for change in ({"observation_height_mm": 199}, {"grasp_height_mm": 24},
+                       {"pregrasp_height_mm": 35}, {"lift_distance_mm": True},
+                       {"lift_distance_mm": 51}, {"retreat_margin_mm": -1},
+                       {"retreat_margin_mm": 16}, {"pregrasp_height_mm": float("nan")}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                grasp.GraspHeights(**change)
+
     def test_recorded_tilt_allows_vertical_grasp_stages(self):
         stages = {"Pregrasp descent": (200, 75), "Grasp descent": (75, 30),
                   "Lift object": (30, 60), "Place object": (60, 30),
